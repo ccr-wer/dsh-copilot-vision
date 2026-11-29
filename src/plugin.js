@@ -161,6 +161,10 @@ const CLICK_RELATIVE_DESCRIPTION =
   '只有 vp_screenshot_diff / vp_wait_change 产生的区域可点；普通 vp_screenshot 的 shotId 没有区域。' +
   '调用前同样必须处于持续授权：由用户按 Shift+Space 开启，' +
   "或调用 vp_request_auth(mode='persistent') 请求。未授权时直接抛错，不会弹卡片。" +
+  '【点击前强制落点校验】注入之前会按 bbox 现截一块当前画面，与 regions[].localPath（你当时看到的原图）逐像素比对：' +
+  '相似度低于 95% 就拒绝点击，抛错「目标区域已发生位移或变化，请重新截图定位」，鼠标不会动。' +
+  '收到这个错误不要原样重试——画面不会自己变回去；必须重新 vp_screenshot_diff / vp_wait_change 拿到新的 shotId 和区域再点。' +
+  '返回的 landingSimilarity 是本次校验的实际相似度（1 = 与当时完全一致）。' +
   THOUGHT_REQUIRED +
   BLIND_CLICK_WARNING +
   AGENT_PROTOCOL
@@ -532,6 +536,8 @@ export function createPlugin(defineTool, ctx, hotkeyState = { available: false, 
             },
           },
           button: { type: 'string', enum: ['left', 'right', 'middle'], required: true },
+          // 点击前落点校验的相似度：1 = 当前画面与该区域原图逐像素一致。
+          landingSimilarity: { type: 'number', required: true },
         },
       },
       render: (_args, value) => [{
@@ -542,7 +548,8 @@ export function createPlugin(defineTool, ctx, hotkeyState = { available: false, 
           `相对 (${value.relative.xPercent}, ${value.relative.yPercent}) → ` +
           `物理 (${value.physical.x}, ${value.physical.y}) → ` +
           `逻辑 (${value.logical.x}, ${value.logical.y})，按键 ${value.button}\n` +
-          `bbox=(${value.bbox.x}, ${value.bbox.y}) ${value.bbox.width}x${value.bbox.height}\n` +
+          `bbox=(${value.bbox.x}, ${value.bbox.y}) ${value.bbox.width}x${value.bbox.height}，` +
+          `落点校验 ${(value.landingSimilarity * 100).toFixed(2)}% 通过\n` +
           JSON.stringify(value),
       }],
     },

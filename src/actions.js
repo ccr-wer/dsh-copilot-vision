@@ -1,5 +1,6 @@
 // Vision-Pilot 工具的业务逻辑（宿主无关）。
-// 本文件只依赖 robot-ts 与 node 内置模块，不 import @deepseek-ai/dsh-tools / cordis，
+// 本文件只依赖 robot-ts、node 内置模块与像素比对库（经 ./landing.js 引入 pngjs/pixelmatch），
+// 不 import @deepseek-ai/dsh-tools / cordis，
 // 因此 test-mvp.mjs 可以直接调用来做回归，不需要 DSH 宿主。
 
 import { mkdir } from 'node:fs/promises'
@@ -10,6 +11,7 @@ import { loadRobotTs } from './robot-ts.js'
 import { permissionHint, withHint } from './platform.js'
 import { checkCanClick, getAuthEpoch, getStatus } from './auth.js'
 import { logState } from './audit.js'
+import { assertBboxOnScreen, assertLandingMatches, LANDING_MIN_SIMILARITY } from './landing.js'
 import { resolveShotsDir } from './paths.js'
 import { get, nextShotId, record } from './shot-index.js'
 
@@ -115,7 +117,7 @@ async function assertGrantStillValid(tool, grant) {
  * 按物理像素坐标点击一次。x/y 来自 vp_screenshot 的图像坐标系；授权闸门先于坐标校验。
  * 授权只认 persistent：unauthorized 直接抛错，不弹卡片、不消费任何东西。
  */
-export async function clickAction(args = {}) {
+export async function clickAction(args = {}, { load = loadRobotTs } = {}) {
   const { x, y } = args
   const gate = checkCanClick()
   if (!gate.allowed) {
@@ -134,12 +136,12 @@ export async function clickAction(args = {}) {
     throw new Error(`vp_click: 坐标不能为负数，收到 x=${x}, y=${y}`)
   }
 
-  return await injectClick({ x, y, button, thought: args.thought, tool: 'vp_click', grant })
+  return await injectClick({ x, y, button, thought: args.thought, tool: 'vp_click', grant }, load)
 }
 
 /** 真实注入的共用实现：参数校验、越界检查、换算逻辑坐标、移动并点击。 */
-async function injectClick({ x, y, button = 'left', thought, tool, grant }) {
-  const { Session, MouseButton } = loadRobotTs()
+async function injectClick({ x, y, button = 'left', thought, tool, grant }, load = loadRobotTs) {
+  const { Session, MouseButton } = load()
   const buttons = {
     left: MouseButton.Left,
     right: MouseButton.Right,
@@ -338,19 +340,66 @@ export function resolveRelativeTarget({ shotId, index, xPercent, yPercent }) {
       `vp_click_relative: index ${index} 超出范围，shotId ${shotId} 只有 ${meta.regions.length} 个区域（1..${meta.regions.length}）`,
     )
   }
-  const bbox = meta.regions[index - 1].bbox
-  return { bbox, physical: relativeToPhysical(bbox, xPercent, yPercent) }
+  const region = meta.regions[index - 1]
+  return {
+    bbox: region.bbox,
+    // 落点校验的参照物：diff 当时把这个区域从「变化后的当前图」裁出来存成 localPath，
+    // 也就是模型当时看到的样子，正好是「屏幕现在还是不是这样」的正确比对基准。
+    localPath: region.localPath,
+    physical: relativeToPhysical(region.bbox, xPercent, yPercent),
+  }
 }
 
 /**
- * 在差分区域内部按相对位置点击。授权闸门与 vp_click 同一顺序：
- * 授权 → 参数合法性 → 越界 → 注入，所以未授权时不会读索引、不会新建 robot-ts 会话。
+ * 按 bbox 现截一小块当前画面，返回 RGBA 与当前屏幕尺寸。
+ * 走的是 screen.capture(region) —— captureMonitor 本身就是 capture(primary.physicalBounds)，
+ * 所以与「全屏截图后裁剪」同一条 native 路径，实测逐字节相同，但只花约 1/3 时间，
+ * 而且不落盘、不占 shotId：全屏 vp-shot-* 是永久证据链，校验这种一次性中间产物不该写进去。
+ * 授权闸门与注入一致：先过 canCaptureScreen，越界在截之前就用与校验函数同一份判据报错。
  */
-export async function clickRelativeAction(args = {}) {
+async function captureLandingPatch({ bbox, where }, { load = loadRobotTs } = {}) {
+  const { Session } = load()
+  const session = await Session.create()
+  try {
+    if (!session.capabilities.canCaptureScreen) {
+      throw new Error(
+        withHint(`${where}: 宿主环境不支持屏幕捕获（canCaptureScreen=false），无法校验落点`, permissionHint('capture')),
+      )
+    }
+    const primary = await session.screen.primaryMonitor()
+    const screen = primary.physicalBounds.size
+    assertBboxOnScreen(bbox, screen, where)
+    let img
+    try {
+      img = await session.screen.capture({
+        origin: { x: bbox.x, y: bbox.y },
+        size: { width: bbox.width, height: bbox.height },
+      })
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      throw new Error(withHint(`${where}: 落点校验截图失败：${detail}`, permissionHint('capture')))
+    }
+    return { data: img.toBuffer(), screen }
+  } finally {
+    await session.dispose()
+  }
+}
+
+/**
+ * 在差分区域内部按相对位置点击。顺序：授权 → 参数合法性 → 落点校验 → 越界 → 注入。
+ * 落点校验排在索引解析之后、injectClick 之前：它要多截一次图、多等几个 await，
+ * 但 injectClick 内部的「最后一次复核到 native 调用之间没有 await」不受影响，
+ * 撤销发生在校验期间时会由它自己的 assertGrantStillValid 拦住。
+ * 校验不通过（含截不了图、参照图已被清理、bbox 出界）一律拒绝点击：fail-closed。
+ */
+export async function clickRelativeAction(args = {}, { load = loadRobotTs } = {}) {
   const grant = captureGrant('vp_click_relative')
 
   const { shotId, index, xPercent, yPercent, button = 'left' } = args
-  const { bbox, physical } = resolveRelativeTarget({ shotId, index, xPercent, yPercent })
+  const { bbox, localPath, physical } = resolveRelativeTarget({ shotId, index, xPercent, yPercent })
+  const where = `vp_click_relative shot#${shotId} region#${index}`
+  const landing = await verifyLanding({ where, bbox, localPath, grant, load })
+
   const clicked = await injectClick({
     x: physical.x,
     y: physical.y,
@@ -358,7 +407,7 @@ export async function clickRelativeAction(args = {}) {
     thought: args.thought,
     tool: 'vp_click_relative',
     grant,
-  })
+  }, load)
   return {
     thought: clicked.thought,
     clicked: true,
@@ -369,5 +418,34 @@ export async function clickRelativeAction(args = {}) {
     physical: clicked.physical,
     logical: clicked.logical,
     button: clicked.button,
+    landingSimilarity: landing.similarity,
+  }
+}
+
+/** 校验结果单独留痕：通过记 landingChecked（含相似度），拒绝记 landingDenied（区分原因）。 */
+async function verifyLanding({ where, bbox, localPath, grant, load }) {
+  let patch
+  try {
+    patch = await captureLandingPatch({ bbox, where }, { load })
+  } catch (error) {
+    logState('landingDenied', 'tool', grant.state, getStatus().state, {
+      tool: 'vp_click_relative', reason: '无法校验', detail: error.message,
+    })
+    throw error
+  }
+  try {
+    const result = assertLandingMatches({
+      where, localPath, bbox, freshData: patch.data, screen: patch.screen,
+    })
+    logState('landingChecked', 'tool', grant.state, getStatus().state, {
+      tool: 'vp_click_relative', similarity: +result.similarity.toFixed(6),
+      changed: result.changed, total: result.total, min: LANDING_MIN_SIMILARITY,
+    })
+    return result
+  } catch (error) {
+    logState('landingDenied', 'tool', grant.state, getStatus().state, {
+      tool: 'vp_click_relative', reason: '落点已变化', detail: error.message,
+    })
+    throw error
   }
 }
