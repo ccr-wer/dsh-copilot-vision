@@ -130,6 +130,7 @@ DSH_HOME=<DSH_HOME> dsh plugin --profile web add file:<绝对路径>/dsh-copilot
 - **平台**：本地主屏。Windows 完整验证；macOS 与 Linux/X11 已接入但未在真机回归。macOS 首次使用需在「系统设置 → 隐私与安全性」授予宿主应用的**辅助功能**与**屏幕录制**权限，改完授权必须重启宿主进程；Linux 需 X11 会话（XTest + XRandR + XRecord），Wayland 会话没有截屏、也没有全局钩子，请改用 Xorg 会话；若走 uinput 注入还需 `/dev/uinput` 读写权限（input 组或 udev 规则）。未拿到全局钩子时插件按 Fail-Closed 收回授权并在错误里给出对应授权入口。pnpm 11 拦截构建脚本时，在 profile 的 `pnpm-workspace.yaml` 中允许 `robot-ts` 构建；native 缺失时插件仍可加载，调用时返回可读错误。
 - **落盘**：截图、索引、审计日志默认在 `os.tmpdir()/vision-pilot-shots/`，`VP_SHOT_DIR` 可整体重定向。
 - **迭代**：tarball 是快照，同版本重新 `add` 会被判 "Already up to date"——改源码后标准流程是 `npm pack` → `remove` → `add`。
+- **版本兼容**：宿主门禁由 `package.json` 的 `engines.dsh: ">=0.1.5-rc.1"` 单独决定。判定发生在 `dsh-app-boot/plugin-compatibility.ts`，用 `semver.satisfies(runtimeVersion, range, { includePrerelease: true })`，且 `runtimeVersion` 取的是 **DSH 发布版本**（`@deepseek-ai/dsh-app-boot` 自己的 version），不是 `dsh-tools` 的版本；`engines.dsh` 一旦存在，`peerDependencies` 完全不参与门禁（仍保留，用于如实描述编译期依赖）。用下界而不是 `^0.2.2-rc.5` 这类写法，是因为 `^x.y.z-prerel` 会脱糖成 `>=x.y.z-prerel <(x.y.z+1)-0`，而 `0.3.0-rc.1 > 0.3.0-0`——**每一根新的 rc 线都会被结构性地排除**，这正是过去每次 DSH 升级插件就显示「未运行」的根因。放开门禁不等于真兼容：宿主升版后仍要核对 `defineTool` 契约（0.3.0-rc.1 实测仍要求 `output: { schema, render }`、`parameters` 仍为 map 风格）；真不兼容时 `createPluginSafe` 把失败收敛成「零工具注册 + 一行宿主日志」，不会带崩宿主。应急也可用宿主自带的 `dsh plugin allow-version` 按 `name@version` × 精确 runtime 版本豁免，但每次升级都要重授，不是长久之计。
 
 ## 限制与边界
 
@@ -154,6 +155,7 @@ DSH_HOME=<DSH_HOME> dsh plugin --profile web add file:<绝对路径>/dsh-copilot
 node test-hotkey.mjs     # 热键 Fail-Closed：触发沿、心跳失效/抛错、启动失败、dispose 幂等（全假 Session）
 node test-mvp.mjs        # 三态授权 + 热键急停/接管 + 撤销竞态 + 等待中断 + 无时钟衰减（约 45s，真实点击屏幕中心）
 node test-diff.mjs       # 差分与索引（单元层不碰屏幕；--integration 需配合动屏）
+node test-compat.mjs     # 兼容性门禁：逐字复刻宿主 plugin-compatibility 的判定，跑版本矩阵 + 本机 asar 真实版本（不碰屏幕、不注入）
 node test-relative.mjs   # 网格渲染 + 相对坐标换算 + 未授权闸门（不截图、不注入）
 node test-wait.mjs       # 轮询语义（--integration 配合静屏/动屏/假基线）
 node test-keyboard.mjs   # 键名解析 + 注入通道分流 + 持续授权闸门（--live 会真的抢一次键盘焦点）
