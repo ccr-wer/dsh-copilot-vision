@@ -13,6 +13,7 @@ import {
   mouseStateAction,
 } from './mouse-actions.js'
 import { diffAction } from './diff.js'
+import { a11yTreeAction } from './a11y.js'
 import { waitChangeAction } from './wait.js'
 import { summarizeAction } from './summarize.js'
 import { getStatus, requestAuth, confirmPending, cancelPending } from './auth.js'
@@ -26,7 +27,8 @@ export const inject = ['tools', 'userQuestions']
 // 必须先于各 description 常量定义（const 无提升，顺序错了模块初始化直接 ReferenceError）。
 const AGENT_PROTOCOL =
   '长程任务工作流建议（必须遵守）：' +
-  '1. 观察（Observe）：每步开始前，用截图或差分确认当前屏幕状态。' +
+  '1. 观察（Observe）：每步开始前，用截图或差分确认当前屏幕状态；需要精确识别控件时先用 vp_a11y_tree ' +
+  '读无障碍树（角色/名称/值/物理像素 center 坐标），再配合视觉确认。' +
   '2. 行动（Act）：默认使用虚拟鼠标工具（vp_mouse_move / vp_mouse_click / vp_mouse_click_relative / ' +
   'vp_mouse_drag / vp_mouse_scroll）操作目标——虚拟光标独立存在于插件内，不会移动用户电脑上的真实鼠标指针。' +
   'vp_click / vp_click_relative 会驱动真实系统鼠标，除非用户明确要求，否则不要使用。' +
@@ -149,6 +151,20 @@ const WAIT_DESCRIPTION =
   AGENT_PROTOCOL +
   CONTEXT_DISCIPLINE +
   MULTI_SCALE_STRATEGY
+
+const A11Y_TREE_DESCRIPTION =
+  '读取窗口的无障碍树（语义快照）：Windows 走 UI Automation，macOS 走 AXUIElement（需辅助功能权限与 Xcode Command Line Tools），' +
+  '返回控件角色、名称、值、AutomationId、物理像素 bounds 与 center、启用/焦点状态。' +
+  '默认读取前台窗口；传 x/y（物理像素）时读取该坐标下的窗口。' +
+  'macOS 上 window.hwnd 字段承载目标进程 pid，bounds/center 已从 AX 逻辑点按 scaleFactor 换算为物理像素。' +
+  'maxDepth 默认 6（1~15），maxNodes 默认 200（1~1000）；超出限制会截断并置 truncated=true。' +
+  '每个节点带 ref（本次快照内的 e1/e2…）、depth、role、name、bounds、center（宽高 > 0 时）等字段；' +
+  '坐标与 vp_screenshot / vp_mouse_click 同一物理像素坐标系——找到目标控件后可直接把 center 交给 vp_mouse_move + vp_mouse_click。' +
+  '只读操作：不移动真实鼠标、不产生系统输入、不需要授权。' +
+  '视觉与语义互补：截图确认「长什么样」，无障碍树确认「是什么控件、叫什么、有没有值」；' +
+  '自绘界面/游戏/部分画布应用可能暴露很少或没有节点，此时回退视觉工具。' +
+  '默认跳过 IsOffscreen 的节点（及其子树）；includeOffscreen=true 时保留。' +
+  AGENT_PROTOCOL
 
 const CLICK_DESCRIPTION =
   '在主屏上点击一次鼠标。入参 x/y 为物理像素坐标，原点为主屏左上角，' +
@@ -752,6 +768,113 @@ export function createPlugin(defineTool, ctx, hotkeyState = { available: false, 
   })
 
   // ---- 虚拟鼠标工具（只驱动虚拟光标，不移动真实指针） ----
+  const a11yTreeTool = defineTool({
+    name: 'vp_a11y_tree',
+    description: A11Y_TREE_DESCRIPTION,
+    parameters: {
+      x: {
+        type: 'number',
+        description: '可选。目标窗口内任意一点的物理像素 x；与 y 同时提供时读取该坐标下的窗口，省略则读前台窗口',
+      },
+      y: {
+        type: 'number',
+        description: '可选。目标窗口内任意一点的物理像素 y；与 x 同时省略或同时提供',
+      },
+      maxDepth: {
+        type: 'number',
+        default: 6,
+        description: '最大遍历深度（根为 0），默认 6，范围 1~15',
+      },
+      maxNodes: {
+        type: 'number',
+        default: 200,
+        description: '最多返回的节点数，默认 200，范围 1~1000；超出时 truncated=true',
+      },
+      includeOffscreen: {
+        type: 'boolean',
+        default: false,
+        description: '是否包含 IsOffscreen 的节点及其子树，默认 false（跳过）',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          platform: { type: 'string', required: true },
+          source: { type: 'string', enum: ['foreground', 'point'], required: true },
+          window: {
+            type: 'object',
+            additionalProperties: false,
+            required: true,
+            properties: {
+              title: { type: 'string', required: true },
+              className: { type: 'string', required: true },
+              hwnd: { type: 'number', required: true },
+              bounds: BBOX_SCHEMA,
+            },
+          },
+          nodeCount: { type: 'number', required: true },
+          truncated: { type: 'boolean', required: true },
+          nodes: {
+            type: 'array',
+            required: true,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                ref: { type: 'string', required: true },
+                depth: { type: 'number', required: true },
+                role: { type: 'string', required: true },
+                name: { type: 'string', required: true },
+                automationId: { type: 'string' },
+                value: { type: 'string' },
+                bounds: BBOX_SCHEMA,
+                center: {
+                  type: 'object',
+                  additionalProperties: false,
+                  properties: {
+                    x: { type: 'number', required: true },
+                    y: { type: 'number', required: true },
+                  },
+                },
+                enabled: { type: 'boolean', required: true },
+                focused: { type: 'boolean' },
+              },
+            },
+          },
+        },
+      },
+      render: (_args, value) => {
+        const describe = (node) => {
+          const parts = [`${'  '.repeat(Math.min(node.depth, 12))}${node.ref} ${node.role}`]
+          if (node.name !== '') parts.push(JSON.stringify(node.name))
+          if (node.automationId !== undefined) parts.push(`id=${node.automationId}`)
+          if (node.value !== undefined) parts.push(`value=${JSON.stringify(node.value)}`)
+          const b = node.bounds
+          parts.push(`@ (${b.x}, ${b.y}) ${b.width}x${b.height}`)
+          if (node.center !== undefined) parts.push(`中心 (${node.center.x}, ${node.center.y})`)
+          if (!node.enabled) parts.push('[disabled]')
+          if (node.focused === true) parts.push('[focused]')
+          return parts.join(' ')
+        }
+        const w = value.window
+        const header =
+          `无障碍树（${value.source === 'point' ? '坐标定位窗口' : '前台窗口'}：` +
+          `${w.title === '' ? '(无标题)' : JSON.stringify(w.title)} [${w.className}]，` +
+          `窗口 (${w.bounds.x}, ${w.bounds.y}) ${w.bounds.width}x${w.bounds.height}，` +
+          `节点 ${value.nodeCount} 个${value.truncated ? '，已截断' : ''}）`
+        return [{
+          type: 'text',
+          text: header + '\n' + value.nodes.map(describe).join('\n') + '\n' + JSON.stringify(value),
+        }]
+      },
+    },
+    async execute(args) {
+      return await a11yTreeAction(args)
+    },
+  })
+
   const mouseMoveTool = defineTool({
     name: 'vp_mouse_move',
     description: MOUSE_MOVE_DESCRIPTION,
@@ -1496,6 +1619,7 @@ export function createPlugin(defineTool, ctx, hotkeyState = { available: false, 
     screenshotTool,
     diffTool,
     waitTool,
+    a11yTreeTool,
     mouseMoveTool,
     mouseClickTool,
     mouseClickRelativeTool,

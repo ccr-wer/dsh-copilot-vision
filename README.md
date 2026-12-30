@@ -25,6 +25,16 @@ V1.7 新增 `vp_mouse_*` 家族：模型操作的是插件自己的**虚拟光�
 - **真实鼠标工具保留**：原有 `vp_click` / `vp_click_relative` 仍走 robot-ts，会移动真实指针；它们已标注为 legacy 并只在用户明确要求真实鼠标时使用，模型默认走虚拟鼠标。
 - **边界**：虚拟事件投递支持 Windows 与 macOS（其他平台直接报错，不静默退回真实鼠标）；投递的是窗口消息 / 定向 CGEvent 而非系统硬件输入，部分依赖真实输入队列的程序（独占全屏游戏、管理员权限窗口、UWP/受保护进程等）可能不响应；需要真实键盘焦点时请配合 `vp_type` / `vp_key`，它们仍作用于当前焦点控件。
 
+### 无障碍树：视觉之外的语义快照（V1.8）
+
+`vp_a11y_tree` 读取窗口的控件树（Windows 走 UI Automation ControlViewWalker；macOS 走 AXUIElement）：每个节点返回 `ref`、`depth`、`role`（Button / Edit / CheckBox / Text / Window…）、`name`、`value`（可读时）、`automationId`、物理像素 `bounds`、`center`、`enabled` 与 `focused`。默认读前台窗口，也可传 `x/y` 定位该坐标下的窗口；`maxDepth`（默认 6，1~15）、`maxNodes`（默认 200，1~1000）防止树过大，超出时 `truncated=true`；Windows 默认跳过 `IsOffscreen` 节点，macOS 无此属性、默认跳过零面积节点（`includeOffscreen=true` 保留）。
+
+- **macOS**：按需用 `clang` 编译 AXUIElement C 助手（缓存在 tmpdir，需 Xcode Command Line Tools 与宿主的「辅助功能」权限）；AX 坐标是逻辑点，先除以 `scaleFactor` 换算成传给辅助功能的定位点，返回前再乘回 `scaleFactor` 统一成物理像素；`window.hwnd` 字段承载目标进程 `pid`。macOS 路径已通过坐标换算/参数构造/结果归一化纯函数测试，但尚未真机实测。
+
+- **与视觉互补**：截图确认「长什么样」，无障碍树确认「是什么控件、叫什么、有没有值」；`center` 与 `vp_screenshot` / `vp_mouse_click` 同为物理像素坐标系，找到控件后可直接把 `center` 交给 `vp_mouse_move` + `vp_mouse_click`（或 `vp_mouse_click` 直接传 x/y）。
+- **只读**：不移动真实鼠标、不产生系统输入、不需要授权。
+- **平台与边界**：支持 Windows 与 macOS；Linux AT-SPI 尚未接入（会明确报错，不返回空树）。自绘界面、游戏、部分画布应用暴露的节点很少，此时回退视觉工具；传统 WinForms 控件经 MSAA 桥接常只报 `Pane`，已按窗口类名保守推断 Button / Edit / Text / ComboBox，值可能读不到。
+
 ### 人机共驾安全：持续授权 + 物理热键急停
 
 V1.3 起授权只有三态：`unauthorized` / `pending-persistent` / `persistent`。铁律：**授权只由人的动作进入和撤销，不由时钟改变**——没有到期时间，没有剩余毫秒，持续授权等再久都不失效（回归测试用 35 秒等待证明这一点）。
@@ -70,6 +80,7 @@ V1.3 起授权只有三态：`unauthorized` / `pending-persistent` / `persistent
 | `vp_screenshot` | 截主屏全屏，返回 `shotId`——后续一切操作的句柄。 |
 | `vp_screenshot_diff` | 与历史截图逐像素差分，输出差异区域 + 网格放大图；可选 `region` 只比对局部。 |
 | `vp_wait_change` | 轮询等待屏幕变化（呼吸阀动态降频 100→200→500ms），检出变化后过约 300ms 静默期（上限 2 秒）确认渲染稳定再返回；超时不消耗 shotId；可选 `region` 只盯局部。 |
+| `vp_a11y_tree` | 读取窗口无障碍树（Windows UI Automation / macOS AXUIElement）：角色/名称/值/AutomationId/物理像素 bounds 与 center；只读，不需授权。 |
 | `vp_mouse_move` | 移动虚拟光标到物理坐标（纯内部状态，不移动真实指针、不需要授权）。 |
 | `vp_mouse_click` | 用虚拟鼠标单击/双击（可省略坐标沿用当前位置；不移动真实指针；需持续授权）。 |
 | `vp_mouse_click_relative` | 在差分区域网格图内用虚拟鼠标按相对百分比点击/双击（复用 95% 落点校验；不移动真实指针；需持续授权）。 |
@@ -154,6 +165,7 @@ DSH_HOME=<DSH_HOME> dsh plugin --profile web add file:<绝对路径>/dsh-copilot
 ## 限制与边界
 
 - **输入能力边界**：键盘输入（`vp_type` 文本 / `vp_key` 按键与组合键）；鼠标侧虚拟鼠标支持移动、单击/双击、拖拽、滚轮（`vp_mouse_*`），真实鼠标工具 `vp_click` 仍只有单击。键盘只作用于**当前焦点控件**，模型无法自己「在地址栏输入」前必须先用鼠标点中输入框。
+- **无障碍树边界**：`vp_a11y_tree` 支持 Windows（UI Automation）与 macOS（AXUIElement，需辅助功能权限与 Xcode Command Line Tools）；只读快照，不直接执行控件动作（用节点 `center` 配合虚拟鼠标点击）；自绘界面/游戏节点少；WinForms 经 MSAA 桥接时 ControlType 多为 Pane，已按窗口类名保守推断；Linux AT-SPI 尚未接入。
 - **失败只降级、不外抛**：工具定义或注册阶段失败（dsh-tools 换了签名、工具重名、schema 被宿主驳回）只记录一行日志并跳过，其余工具照常注册；热键初始化全程 try/catch，失败时 `hotkeyAvailable:false` 并按 Fail-Closed 收回授权。插件不会把异常抛给宿主，也不会在宿主启动路径上加载原生模块。
 - **输入法干扰**：中文输入法会吞掉扫描码注入的字母键（按下不落字，要到下一次 Enter 才吐幽灵字符）。插件已对无修饰键的字符键改走 Unicode 直注绕开它，但用户在输入法里挂着的组合串仍会被 `vp_key enter` 一起提交。
 - **聊天窗口自干扰**：宿主聊天窗口的流式重绘会被当成屏幕变化（实测覆盖率约为变化门限的 14 倍）。等页面加载时，优先给 `vp_wait_change` / `vp_screenshot_diff` 传 `region` 只盯目标区域，或先把聊天窗口移出主屏、最小化。
@@ -182,6 +194,8 @@ node test-summarize.mjs  # 记忆压缩：5 张截图保留 2 张，校验清理
 node test-platform.mjs   # 平台提示与能力位分流（可注入 platform，不碰屏幕、不 import native）
 node test-virtual-mouse.mjs          # 虚拟鼠标单元层：渲染/状态/授权闸门/假输入派发/落点校验/工具注册（不碰屏幕）
 node test-virtual-mouse.mjs --live   # 额外启动 WinForms 靶窗口，验证真实光标不动、窗口收到点击/双击/拖拽/滚轮
+node test-a11y.mjs                   # 无障碍树单元层：参数校验 + 工具注册（不弹窗口）
+node test-a11y.mjs --live            # 额外启动 WPF 靶窗口，验证真实 UI Automation 快照字段与物理坐标
 ```
 
 ---
