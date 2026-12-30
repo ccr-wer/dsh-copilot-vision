@@ -4,6 +4,14 @@
 // 本文件不直接 import 宿主包。
 
 import { screenshotAction, clickAction, clickRelativeAction, typeAction, keyAction, normalizeThought } from './actions.js'
+import {
+  moveMouseAction,
+  clickMouseAction,
+  clickRelativeMouseAction,
+  dragMouseAction,
+  scrollMouseAction,
+  mouseStateAction,
+} from './mouse-actions.js'
 import { diffAction } from './diff.js'
 import { waitChangeAction } from './wait.js'
 import { summarizeAction } from './summarize.js'
@@ -19,7 +27,9 @@ export const inject = ['tools', 'userQuestions']
 const AGENT_PROTOCOL =
   '长程任务工作流建议（必须遵守）：' +
   '1. 观察（Observe）：每步开始前，用截图或差分确认当前屏幕状态。' +
-  '2. 行动（Act）：点击目标（绝对坐标或相对坐标）。' +
+  '2. 行动（Act）：默认使用虚拟鼠标工具（vp_mouse_move / vp_mouse_click / vp_mouse_click_relative / ' +
+  'vp_mouse_drag / vp_mouse_scroll）操作目标——虚拟光标独立存在于插件内，不会移动用户电脑上的真实鼠标指针。' +
+  'vp_click / vp_click_relative 会驱动真实系统鼠标，除非用户明确要求，否则不要使用。' +
   '3. 等待（Wait）：点击后必须立刻调用 vp_wait_change，确认界面给出了反馈。' +
   '4. 验证（Verify）：结合 wait_change 的返回结果（变化区域、超时），判断是否达到了本步目标；' +
   '注意 coverage 低不代表界面没变——相同底色的元素位移或扩展可能覆盖率极低但布局已巨变，' +
@@ -68,6 +78,8 @@ const SCREENSHOT_DESCRIPTION =
   '返回值中的 scaleFactor 用于把图像坐标换算成鼠标注入所需的逻辑坐标；' +
   '调用 vp_click 时直接传图像上的物理像素坐标即可，换算由 vp_click 内部完成。' +
   '返回的 shotId 可用于 vp_screenshot_diff 的 baseline 参数。' +
+  '若虚拟鼠标已定位，返回值还会额外带 cursorPath：一张叠加了虚拟光标的视图（白底黑边箭头 + 红色尖端锚点，' +
+  '箭头尖端就是虚拟鼠标物理坐标），方便你确认虚拟鼠标位置；原始截图 path 保持逐字节干净，差分/落点校验/归档仍用它。' +
   AGENT_PROTOCOL +
   CONTEXT_DISCIPLINE +
   MULTI_SCALE_STRATEGY
@@ -143,6 +155,8 @@ const CLICK_DESCRIPTION =
   '与 vp_screenshot 返回图像的坐标系一致。' +
   '内部会除以主屏 scaleFactor 换算成逻辑坐标再注入鼠标，调用方不要自己换算。' +
   '坐标越界会直接抛错，不会静默夹到边界。' +
+  '【真实鼠标】本工具会移动用户电脑上的真实系统指针；模型默认应改用虚拟鼠标工具 vp_mouse_click，' +
+  '除非用户明确要求使用真实鼠标，否则不要调用本工具。' +
   '调用前必须处于持续授权（persistent）：由用户按 Shift+Space 开启，' +
   "或调用 vp_request_auth(mode='persistent') 请求人类确认。未授权时会直接抛错，不会弹卡片。" +
   'MVP 阶段仅支持单击：不支持拖拽、滚轮、双击；键盘输入请用 vp_type / vp_key。' +
@@ -152,6 +166,8 @@ const CLICK_DESCRIPTION =
 
 const CLICK_RELATIVE_DESCRIPTION =
   '在某个差分区域内部按相对位置点击，不需要自己计算全局像素坐标。' +
+  '【真实鼠标】本工具会移动用户电脑上的真实系统指针；模型默认应改用虚拟鼠标工具 vp_mouse_click_relative，' +
+  '除非用户明确要求使用真实鼠标，否则不要调用本工具。' +
   'shotId 用 vp_screenshot_diff / vp_wait_change 返回的 currentShotId；index 是 regions 数组里的 1-based 序号。' +
   'xPercent/yPercent 是 0.0~1.0 的相对位置：0 表示区域左/上边缘，1 表示右/下边缘。' +
   '建议先看该区域的 gridPath：那是按面积自适应放大的网格图（倍数见 regions[].gridScale），横向/纵向每一小格 = 20 物理像素，' +
@@ -200,6 +216,76 @@ const KEY_DESCRIPTION =
   '走真实扫描码，组合键语义是真的。' +
   '【输入法提示】：如果用户正在用输入法打字，组合串还挂在输入法里，本工具按 Enter 会把它一起提交出去。' +
   THOUGHT_REQUIRED +
+  AGENT_PROTOCOL
+
+// ---- 虚拟鼠标工具（vp_mouse_*）：只驱动插件内虚拟光标，不移动真实指针 ----
+const VIRTUAL_MOUSE_NOTE =
+  '【虚拟鼠标】本工具只操作插件自己的虚拟光标，不会移动用户电脑上的真实鼠标指针：' +
+  '虚拟光标的位置由 vp_mouse_move 维护，并会叠加到 vp_screenshot 返回的 cursorPath 视图里' +
+  '（白底黑边箭头 + 红色尖端锚点，箭头尖端就是虚拟光标物理坐标）。' +
+  '事件只投递给目标坐标下的窗口/应用进程（Windows 经窗口消息，macOS 经 CGEventPostToPid），真实指针纹丝不动。'
+
+const MOUSE_MOVE_DESCRIPTION =
+  '移动虚拟光标到主屏物理像素坐标 (x, y)，原点为主屏左上角，与 vp_screenshot 图像坐标系一致。' +
+  '纯插件内部状态：不移动真实系统指针、不产生任何系统事件、不需要授权、不加载原生鼠标模块。' +
+  '虚拟光标定位后，vp_screenshot 会额外返回 cursorPath 叠加视图（箭头尖端 = 虚拟坐标），' +
+  'vp_mouse_click / vp_mouse_drag / vp_mouse_scroll 不传坐标时也默认作用在虚拟光标当前位置。' +
+  '越界坐标会直接报错，不会静默夹到边界。' +
+  VIRTUAL_MOUSE_NOTE +
+  THOUGHT_REQUIRED +
+  AGENT_PROTOCOL
+
+const MOUSE_CLICK_DESCRIPTION =
+  '用虚拟鼠标在目标位置点击一次（clicks=1）或双击（clicks=2）。' +
+  'x/y 可省略：省略时点击虚拟光标当前位置（需先 vp_mouse_move 定位）；传入时先定位到该物理坐标再点击。' +
+  'button 支持 left / right / middle。点击前会先向目标投递一条鼠标移动，再发送按下/抬起；' +
+  '双击时追加二次点击。事件只投递给坐标下的窗口，不移动真实光标。' +
+  '需要持续授权（persistent）：用户按 Shift+Space 开启，或调用 vp_request_auth(mode="persistent")；' +
+  '未授权直接抛错，不会弹卡片。返回的 targetClass / targetTitle 是收到事件的目标窗口标识。' +
+  VIRTUAL_MOUSE_NOTE +
+  THOUGHT_REQUIRED +
+  BLIND_CLICK_WARNING +
+  AGENT_PROTOCOL
+
+const MOUSE_CLICK_RELATIVE_DESCRIPTION =
+  '用虚拟鼠标在某个差分区域内部按相对位置点击，不需要自己计算全局像素坐标。' +
+  'shotId 用 vp_screenshot_diff / vp_wait_change 返回的 currentShotId；index 是 regions 数组里的 1-based 序号。' +
+  'xPercent/yPercent 是 0.0~1.0 的相对位置（0 = 左/上边缘，1 = 右/下边缘），换算由本工具完成。' +
+  'clicks=2 表示双击，button 支持 left / right / middle。' +
+  '【点击前强制落点校验】与 vp_click_relative 相同：注入前按 bbox 现截当前画面与 regions[].localPath 逐像素比对，' +
+  '相似度低于 95% 直接拒绝点击（虚拟光标与系统指针都不会动），必须重新截图定位。' +
+  '事件走虚拟鼠标投递，不移动真实光标。需要持续授权（persistent）。' +
+  VIRTUAL_MOUSE_NOTE +
+  THOUGHT_REQUIRED +
+  BLIND_CLICK_WARNING +
+  AGENT_PROTOCOL
+
+const MOUSE_DRAG_DESCRIPTION =
+  '用虚拟鼠标拖拽：在起点按下，分步移动到终点，再抬起。' +
+  '终点 toX/toY 必填；起点默认是虚拟光标当前位置，也可用 fromX/fromY 指定。' +
+  'button 支持 left / right / middle；durationMs 控制拖拽平滑时长（默认 200，范围 0~5000，0 为一步到位）。' +
+  '全程向起点所在窗口投递 按下 / 带按键状态的移动 / 抬起 事件，不移动真实光标。' +
+  '拖拽结束（包含中途出错）都会补发抬起消息，不会留下卡住的按键。' +
+  '整段拖拽由助手进程一次完成，急停后最多完成已经开始的这一次拖拽。需要持续授权（persistent）。' +
+  VIRTUAL_MOUSE_NOTE +
+  THOUGHT_REQUIRED +
+  AGENT_PROTOCOL
+
+const MOUSE_SCROLL_DESCRIPTION =
+  '用虚拟鼠标滚动滚轮。deltaY 必填（正数向上滚、负数向下滚），deltaX 可选（正数向右、负数向左），' +
+  '单位由 unit 决定：line（默认，每单位 120 WHEEL_DELTA）或 pixel（高分辨率滚动，直接投递像素增量）。' +
+  'x/y 可省略：省略时作用在虚拟光标当前位置（需先 vp_mouse_move 定位）；传入时先定位到该坐标再滚动。' +
+  '滚轮消息按该坐标下的窗口投递，不移动真实光标。需要持续授权（persistent）。' +
+  VIRTUAL_MOUSE_NOTE +
+  THOUGHT_REQUIRED +
+  AGENT_PROTOCOL
+
+const MOUSE_STATE_DESCRIPTION =
+  '只读查询虚拟鼠标状态（不改变任何东西，不产生系统事件，不需要授权）。' +
+  '返回 positioned（是否已定位）、physical（虚拟光标物理坐标，仅定位后存在）、' +
+  'screen（最近确认的主屏几何，含 width/height/scaleFactor）、lastAction（最近一次操作虚拟鼠标的工具名）、' +
+  'platformSupported（当前平台是否支持虚拟事件投递，Windows 与 macOS 为 true）。' +
+  '它只看插件内部的虚拟光标，与用户真实鼠标指针的位置无关。' +
   AGENT_PROTOCOL
 
 const AUTH_REQUEST_DESCRIPTION =
@@ -363,6 +449,7 @@ export function createPlugin(defineTool, ctx, hotkeyState = { available: false, 
         properties: {
           shotId: { type: 'number', required: true },
           path: { type: 'string', required: true },
+          cursorPath: { type: 'string' },
           width: { type: 'number', required: true },
           height: { type: 'number', required: true },
           scaleFactor: { type: 'number', required: true },
@@ -385,6 +472,9 @@ export function createPlugin(defineTool, ctx, hotkeyState = { available: false, 
           `图像尺寸：${value.width}x${value.height}（物理像素，原点为主屏左上角）\n` +
           `主屏 physicalBounds：${value.physicalBounds.width}x${value.physicalBounds.height}\n` +
           `scaleFactor：${value.scaleFactor}\n` +
+          (value.cursorPath !== undefined
+            ? `虚拟光标叠加视图：${value.cursorPath}（箭头尖端 = 虚拟鼠标物理坐标；原始截图 ${value.path} 未改动）\n`
+            : '') +
           JSON.stringify(value) +
           noticeLine(),
       }],
@@ -658,6 +748,434 @@ export function createPlugin(defineTool, ctx, hotkeyState = { available: false, 
         method: result.method,
         success: true,
       }
+    },
+  })
+
+  // ---- 虚拟鼠标工具（只驱动虚拟光标，不移动真实指针） ----
+  const mouseMoveTool = defineTool({
+    name: 'vp_mouse_move',
+    description: MOUSE_MOVE_DESCRIPTION,
+    parameters: {
+      x: {
+        type: 'number',
+        required: true,
+        description: '虚拟光标目标物理像素 x 坐标，原点为主屏左上角，取值 0 <= x < 主屏物理宽度',
+      },
+      y: {
+        type: 'number',
+        required: true,
+        description: '虚拟光标目标物理像素 y 坐标，原点为主屏左上角，取值 0 <= y < 主屏物理高度',
+      },
+      thought: {
+        type: 'string',
+        required: true,
+        description: '一句话说明你现在要做什么（例如「我把虚拟鼠标移到搜索框上」），会作为进度旁白展示给用户',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          thought: { type: 'string', required: true },
+          moved: { type: 'boolean', required: true },
+          physical: {
+            type: 'object',
+            additionalProperties: false,
+            required: true,
+            properties: {
+              x: { type: 'number', required: true },
+              y: { type: 'number', required: true },
+            },
+          },
+          screen: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              width: { type: 'number', required: true },
+              height: { type: 'number', required: true },
+              scaleFactor: { type: 'number', required: true },
+            },
+          },
+        },
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text:
+          `旁白：${value.thought}\n` +
+          `虚拟鼠标已移动到物理 (${value.physical.x}, ${value.physical.y})（真实指针未动）\n` +
+          JSON.stringify(value),
+      }],
+    },
+    async execute(args) {
+      return await moveMouseAction(args)
+    },
+  })
+
+  const mouseClickTool = defineTool({
+    name: 'vp_mouse_click',
+    description: MOUSE_CLICK_DESCRIPTION,
+    parameters: {
+      x: {
+        type: 'number',
+        description: '可选。物理像素 x 坐标；省略时点击虚拟光标当前位置',
+      },
+      y: {
+        type: 'number',
+        description: '可选。物理像素 y 坐标；省略时点击虚拟光标当前位置（与 x 同时省略或同时提供）',
+      },
+      button: {
+        type: 'string',
+        enum: ['left', 'right', 'middle'],
+        default: 'left',
+        description: '鼠标按键，默认 left',
+      },
+      clicks: {
+        type: 'number',
+        enum: [1, 2],
+        default: 1,
+        description: '点击次数：1 = 单击，2 = 双击，默认 1',
+      },
+      thought: {
+        type: 'string',
+        required: true,
+        description: '一句话说明你现在要做什么（例如「我用虚拟鼠标点击搜索框」），会作为进度旁白展示给用户',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          thought: { type: 'string', required: true },
+          clicked: { type: 'boolean', required: true },
+          clicks: { type: 'number', required: true },
+          physical: {
+            type: 'object',
+            additionalProperties: false,
+            required: true,
+            properties: {
+              x: { type: 'number', required: true },
+              y: { type: 'number', required: true },
+            },
+          },
+          button: { type: 'string', enum: ['left', 'right', 'middle'], required: true },
+          targetClass: { type: 'string' },
+          targetTitle: { type: 'string' },
+        },
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text:
+          `旁白：${value.thought}\n` +
+          `虚拟鼠标${value.clicks === 2 ? '双击' : '单击'}完成：物理 (${value.physical.x}, ${value.physical.y})，` +
+          `按键 ${value.button}（真实指针未动）` +
+          (value.targetTitle !== undefined || value.targetClass !== undefined
+            ? `；目标窗口：${value.targetTitle ?? ''}${value.targetClass !== undefined ? ` [${value.targetClass}]` : ''}`
+            : '') +
+          `\n` + JSON.stringify(value),
+      }],
+    },
+    async execute(args) {
+      return await clickMouseAction(args)
+    },
+  })
+
+  const mouseClickRelativeTool = defineTool({
+    name: 'vp_mouse_click_relative',
+    description: MOUSE_CLICK_RELATIVE_DESCRIPTION,
+    parameters: {
+      shotId: {
+        type: 'number',
+        required: true,
+        description: 'vp_screenshot_diff / vp_wait_change 返回的 currentShotId（数字），该截图必须带差分区域',
+      },
+      index: {
+        type: 'number',
+        required: true,
+        description: '差分区域序号，1-based，对应返回的 regions[0] 为 1',
+      },
+      xPercent: {
+        type: 'number',
+        required: true,
+        description: '横向相对位置 0.0~1.0：0 = bbox 左边缘，1 = bbox 右边缘',
+      },
+      yPercent: {
+        type: 'number',
+        required: true,
+        description: '纵向相对位置 0.0~1.0：0 = bbox 上边缘，1 = bbox 下边缘',
+      },
+      button: {
+        type: 'string',
+        enum: ['left', 'right', 'middle'],
+        default: 'left',
+        description: '鼠标按键，默认 left',
+      },
+      clicks: {
+        type: 'number',
+        enum: [1, 2],
+        default: 1,
+        description: '点击次数：1 = 单击，2 = 双击，默认 1',
+      },
+      thought: {
+        type: 'string',
+        required: true,
+        description: '一句话说明你现在要做什么（例如「我用虚拟鼠标点击搜索结果第二条」），会作为进度旁白展示给用户',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          thought: { type: 'string', required: true },
+          clicked: { type: 'boolean', required: true },
+          clicks: { type: 'number', required: true },
+          shotId: { type: 'number', required: true },
+          index: { type: 'number', required: true },
+          bbox: BBOX_SCHEMA,
+          relative: {
+            type: 'object',
+            additionalProperties: false,
+            required: true,
+            properties: {
+              xPercent: { type: 'number', required: true },
+              yPercent: { type: 'number', required: true },
+            },
+          },
+          physical: {
+            type: 'object',
+            additionalProperties: false,
+            required: true,
+            properties: {
+              x: { type: 'number', required: true },
+              y: { type: 'number', required: true },
+            },
+          },
+          button: { type: 'string', enum: ['left', 'right', 'middle'], required: true },
+          landingSimilarity: { type: 'number', required: true },
+          targetClass: { type: 'string' },
+          targetTitle: { type: 'string' },
+        },
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text:
+          `旁白：${value.thought}\n` +
+          `虚拟相对点击完成：shot #${value.shotId} region #${value.index}，` +
+          `相对 (${value.relative.xPercent}, ${value.relative.yPercent}) → 物理 (${value.physical.x}, ${value.physical.y})，` +
+          `按键 ${value.button}${value.clicks === 2 ? '（双击）' : ''}（真实指针未动），` +
+          `落点校验 ${(value.landingSimilarity * 100).toFixed(2)}% 通过\n` +
+          JSON.stringify(value),
+      }],
+    },
+    async execute(args) {
+      return await clickRelativeMouseAction(args)
+    },
+  })
+
+  const mouseDragTool = defineTool({
+    name: 'vp_mouse_drag',
+    description: MOUSE_DRAG_DESCRIPTION,
+    parameters: {
+      fromX: {
+        type: 'number',
+        description: '可选。起点物理像素 x；省略时从虚拟光标当前位置开始',
+      },
+      fromY: {
+        type: 'number',
+        description: '可选。起点物理像素 y；与 fromX 同时省略或同时提供',
+      },
+      toX: {
+        type: 'number',
+        required: true,
+        description: '终点物理像素 x 坐标',
+      },
+      toY: {
+        type: 'number',
+        required: true,
+        description: '终点物理像素 y 坐标',
+      },
+      button: {
+        type: 'string',
+        enum: ['left', 'right', 'middle'],
+        default: 'left',
+        description: '拖拽按键，默认 left',
+      },
+      durationMs: {
+        type: 'number',
+        default: 200,
+        description: '拖拽平滑时长（毫秒），默认 200，范围 0~5000；0 表示一步到位',
+      },
+      thought: {
+        type: 'string',
+        required: true,
+        description: '一句话说明你现在要做什么（例如「我把虚拟鼠标从滑块拖到最右端」），会作为进度旁白展示给用户',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          thought: { type: 'string', required: true },
+          dragged: { type: 'boolean', required: true },
+          from: {
+            type: 'object',
+            additionalProperties: false,
+            required: true,
+            properties: {
+              x: { type: 'number', required: true },
+              y: { type: 'number', required: true },
+            },
+          },
+          to: {
+            type: 'object',
+            additionalProperties: false,
+            required: true,
+            properties: {
+              x: { type: 'number', required: true },
+              y: { type: 'number', required: true },
+            },
+          },
+          button: { type: 'string', enum: ['left', 'right', 'middle'], required: true },
+          durationMs: { type: 'number', required: true },
+        },
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text:
+          `旁白：${value.thought}\n` +
+          `虚拟鼠标拖拽完成：(${value.from.x}, ${value.from.y}) → (${value.to.x}, ${value.to.y})，` +
+          `按键 ${value.button}，时长 ${value.durationMs}ms（真实指针未动）\n` +
+          JSON.stringify(value),
+      }],
+    },
+    async execute(args) {
+      return await dragMouseAction(args)
+    },
+  })
+
+  const mouseScrollTool = defineTool({
+    name: 'vp_mouse_scroll',
+    description: MOUSE_SCROLL_DESCRIPTION,
+    parameters: {
+      deltaY: {
+        type: 'number',
+        required: true,
+        description: '纵向滚动量：正数向上滚，负数向下滚；deltaY 与 deltaX 不能同时为 0',
+      },
+      deltaX: {
+        type: 'number',
+        default: 0,
+        description: '横向滚动量：正数向右，负数向左，默认 0',
+      },
+      unit: {
+        type: 'string',
+        enum: ['line', 'pixel'],
+        default: 'line',
+        description: '滚动单位：line（行，默认，每单位 120）或 pixel（像素增量）',
+      },
+      x: {
+        type: 'number',
+        description: '可选。滚动点物理像素 x；省略时在虚拟光标当前位置滚动',
+      },
+      y: {
+        type: 'number',
+        description: '可选。滚动点物理像素 y；与 x 同时省略或同时提供',
+      },
+      thought: {
+        type: 'string',
+        required: true,
+        description: '一句话说明你现在要做什么（例如「我用虚拟鼠标向下滚动页面」），会作为进度旁白展示给用户',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          thought: { type: 'string', required: true },
+          scrolled: { type: 'boolean', required: true },
+          physical: {
+            type: 'object',
+            additionalProperties: false,
+            required: true,
+            properties: {
+              x: { type: 'number', required: true },
+              y: { type: 'number', required: true },
+            },
+          },
+          delta: {
+            type: 'object',
+            additionalProperties: false,
+            required: true,
+            properties: {
+              vertical: { type: 'number', required: true },
+              horizontal: { type: 'number', required: true },
+              unit: { type: 'string', enum: ['line', 'pixel'], required: true },
+            },
+          },
+        },
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text:
+          `旁白：${value.thought}\n` +
+          `虚拟鼠标滚动完成：物理 (${value.physical.x}, ${value.physical.y})，` +
+          `纵向 ${value.delta.vertical} / 横向 ${value.delta.horizontal}（单位 ${value.delta.unit}，真实指针未动）\n` +
+          JSON.stringify(value),
+      }],
+    },
+    async execute(args) {
+      return await scrollMouseAction(args)
+    },
+  })
+
+  const mouseStateTool = defineTool({
+    name: 'vp_mouse_state',
+    description: MOUSE_STATE_DESCRIPTION,
+    parameters: {},
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          positioned: { type: 'boolean', required: true },
+          physical: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              x: { type: 'number', required: true },
+              y: { type: 'number', required: true },
+            },
+          },
+          screen: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              width: { type: 'number', required: true },
+              height: { type: 'number', required: true },
+              scaleFactor: { type: 'number', required: true },
+            },
+          },
+          lastAction: { type: 'string' },
+          platformSupported: { type: 'boolean', required: true },
+        },
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: value.positioned
+          ? `虚拟鼠标位置：物理 (${value.physical.x}, ${value.physical.y})；` +
+            `平台支持 ${value.platformSupported ? '是' : '否'}` +
+            (value.lastAction !== undefined ? `；最近动作 ${value.lastAction}` : '') +
+            `\n` + JSON.stringify(value)
+          : `虚拟鼠标尚未定位（先调用 vp_mouse_move）；平台支持 ${value.platformSupported ? '是' : '否'}\n` +
+            JSON.stringify(value),
+      }],
+    },
+    async execute() {
+      return mouseStateAction()
     },
   })
 
@@ -978,6 +1496,12 @@ export function createPlugin(defineTool, ctx, hotkeyState = { available: false, 
     screenshotTool,
     diffTool,
     waitTool,
+    mouseMoveTool,
+    mouseClickTool,
+    mouseClickRelativeTool,
+    mouseDragTool,
+    mouseScrollTool,
+    mouseStateTool,
     clickTool,
     clickRelativeTool,
     typeTool,

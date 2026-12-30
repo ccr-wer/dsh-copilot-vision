@@ -13,6 +13,7 @@ import { createPluginSafe } from './plugin.js'
 import { startHotkey } from './hotkey.js'
 import { togglePersistent, revokeAll } from './auth.js'
 import { cleanupVisualFragments } from './paths.js'
+import { disposeVirtualInput } from './virtual-input.js'
 
 export const name = 'dsh-copilot-vision'
 export const inject = ['tools', 'userQuestions']
@@ -85,6 +86,8 @@ export function apply(ctx) {
         clearTimeout(timer)
         timer = undefined
       }
+      // 虚拟鼠标的 Windows 助手进程也是长驻资源，随插件卸载一起收掉。
+      disposeVirtualInput()
       if (handle !== undefined) {
         const current = handle
         handle = undefined

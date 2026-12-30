@@ -14,14 +14,15 @@ import { logState } from './audit.js'
 import { assertBboxOnScreen, assertLandingMatches, LANDING_MIN_SIMILARITY } from './landing.js'
 import { resolveShotsDir } from './paths.js'
 import { get, nextShotId, record } from './shot-index.js'
+import { getVirtualMouse, renderCursorView } from './virtual-mouse.js'
 
 // 目录解析集中在 src/paths.js（截图与审计日志共用同一个目录）。
 // 之前用相对 src/ 的 .vp-shots，tarball 安装后会落进
 // node_modules/vision-pilot/.vp-shots —— 用户找不到，重装即丢。
 
 /** 主屏全屏截图，落盘为 PNG。每次调用新建会话，用完即 dispose（MVP 不做会话复用）。 */
-export async function screenshotAction() {
-  const { Session } = loadRobotTs()
+export async function screenshotAction({ load = loadRobotTs } = {}) {
+  const { Session } = load()
   const session = await Session.create()
   try {
     if (!session.capabilities.canCaptureScreen) {
@@ -53,6 +54,16 @@ export async function screenshotAction() {
       scaleFactor: primary.scaleFactor,
       physicalBounds: { width, height },
     })
+    // 虚拟鼠标已定位时，另存一张叠加了虚拟光标的视图文件给模型看；
+    // 原始截图逐字节不动，差分/落点校验/归档仍以原始截图为准。
+    let cursorPath
+    const vm = getVirtualMouse()
+    if (vm.positioned) {
+      const annotated = join(dir, `vp-shot-${stamp}-cursor.png`)
+      if (renderCursorView(path, annotated, vm.physical.x, vm.physical.y)) {
+        cursorPath = annotated
+      }
+    }
     return {
       shotId,
       path,
@@ -60,6 +71,7 @@ export async function screenshotAction() {
       height: img.height,
       scaleFactor: primary.scaleFactor,
       physicalBounds: { width, height },
+      ...(cursorPath !== undefined ? { cursorPath } : {}),
     }
   } finally {
     await session.dispose()
@@ -88,12 +100,12 @@ function denyInjection(tool, gate, extra = {}) {
 }
 
 /** 放行注入后记一笔；不改变授权状态，只留「这一次真的注入了」的证据。 */
-function allowInjection(tool, extra = {}, grantedState = getStatus().state) {
+export function allowInjection(tool, extra = {}, grantedState = getStatus().state) {
   logState('actionAllowed', 'tool', grantedState, getStatus().state, { tool, ...extra })
 }
 
 /** 放行快照：决策时的授权代数与状态，注入前用它做最后一次同步复核。 */
-function captureGrant(tool) {
+export function captureGrant(tool) {
   const gate = checkCanClick()
   if (!gate.allowed) denyInjection(tool, gate)
   return { epoch: getAuthEpoch(), state: getStatus().state }
@@ -105,7 +117,7 @@ function captureGrant(tool) {
  * 复核通过到 native 调用之间没有 await，JS 单线程保证不会再有授权翻转插进来。
  * 用 epoch 而不是只看 allowed：撤销后又立刻授权也算翻转，旧动作不得继续飞。
  */
-async function assertGrantStillValid(tool, grant) {
+export async function assertGrantStillValid(tool, grant) {
   await Promise.resolve()
   if (checkCanClick().allowed && getAuthEpoch() === grant.epoch) return
   const state = getStatus().state
@@ -379,7 +391,7 @@ async function captureLandingPatch({ bbox, where }, { load = loadRobotTs } = {})
       const detail = error instanceof Error ? error.message : String(error)
       throw new Error(withHint(`${where}: 落点校验截图失败：${detail}`, permissionHint('capture')))
     }
-    return { data: img.toBuffer(), screen }
+    return { data: img.toBuffer(), screen, scaleFactor: primary.scaleFactor }
   } finally {
     await session.dispose()
   }
@@ -398,7 +410,7 @@ export async function clickRelativeAction(args = {}, { load = loadRobotTs } = {}
   const { shotId, index, xPercent, yPercent, button = 'left' } = args
   const { bbox, localPath, physical } = resolveRelativeTarget({ shotId, index, xPercent, yPercent })
   const where = `vp_click_relative shot#${shotId} region#${index}`
-  const landing = await verifyLanding({ where, bbox, localPath, grant, load })
+  const landing = await verifyLanding({ where, bbox, localPath, grant, load, tool: 'vp_click_relative' })
 
   const clicked = await injectClick({
     x: physical.x,
@@ -423,13 +435,13 @@ export async function clickRelativeAction(args = {}, { load = loadRobotTs } = {}
 }
 
 /** 校验结果单独留痕：通过记 landingChecked（含相似度），拒绝记 landingDenied（区分原因）。 */
-async function verifyLanding({ where, bbox, localPath, grant, load }) {
+export async function verifyLanding({ where, bbox, localPath, grant, load, tool = 'vp_click_relative' }) {
   let patch
   try {
     patch = await captureLandingPatch({ bbox, where }, { load })
   } catch (error) {
     logState('landingDenied', 'tool', grant.state, getStatus().state, {
-      tool: 'vp_click_relative', reason: '无法校验', detail: error.message,
+      tool, reason: '无法校验', detail: error.message,
     })
     throw error
   }
@@ -438,13 +450,13 @@ async function verifyLanding({ where, bbox, localPath, grant, load }) {
       where, localPath, bbox, freshData: patch.data, screen: patch.screen,
     })
     logState('landingChecked', 'tool', grant.state, getStatus().state, {
-      tool: 'vp_click_relative', similarity: +result.similarity.toFixed(6),
+      tool, similarity: +result.similarity.toFixed(6),
       changed: result.changed, total: result.total, min: LANDING_MIN_SIMILARITY,
     })
-    return result
+    return { ...result, screen: patch.screen, scaleFactor: patch.scaleFactor }
   } catch (error) {
     logState('landingDenied', 'tool', grant.state, getStatus().state, {
-      tool: 'vp_click_relative', reason: '落点已变化', detail: error.message,
+      tool, reason: '落点已变化', detail: error.message,
     })
     throw error
   }
