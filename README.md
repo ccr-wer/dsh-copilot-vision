@@ -23,7 +23,7 @@ V1.7 新增 `vp_mouse_*` 家族：模型操作的是插件自己的**虚拟光�
 - **可视化**：虚拟光标定位后，`vp_screenshot` 会额外返回 `cursorPath` 视图（白底黑边箭头 + 红色尖端锚点，尖端即虚拟光标物理坐标）。原始截图 `path` 逐字节不变，差分 / 落点校验 / 归档 / `localPath` 仍只用原始截图，不会被光标像素污染。
 - **工具集**：`vp_mouse_move`（定位）、`vp_mouse_click`（单击/双击/右键/中键，可省略坐标沿用当前位置）、`vp_mouse_click_relative`（复用 95% 落点校验，走虚拟投递）、`vp_mouse_drag`（按下→分步移动→抬起，异常也补发抬起）、`vp_mouse_scroll`（行/像素，`deltaY>0` 向上、`deltaX>0` 向右）、`vp_mouse_state`（只读查询位置/屏幕几何/平台支持）。
 - **授权与急停**：click / drag / scroll / click_relative 共享 V1.3 的 `persistent` 授权与 Shift+Space 急停；未授权直接拦截。拖拽由助手一次完成，急停后最多完成已经开始的这一次拖拽（与 `vp_type` 的分块语义一致）。
-- **真实鼠标工具保留**：原有 `vp_click` / `vp_click_relative` 仍走 robot-ts，会移动真实指针；它们已标注为 legacy 并只在用户明确要求真实鼠标时使用，模型默认走虚拟鼠标。
+- **真实鼠标工具作为降级方案保留**：原有 `vp_click` / `vp_click_relative` 仍走 robot-ts，会移动真实指针。默认仍走虚拟鼠标；仅当用户明确要求，或虚拟鼠标投递失败 / 目标界面明显不响应（点击后无变化、合成事件被忽略等）且已向用户说明时，模型才可改用它们降级，并在 `thought` 里标明是降级到真实鼠标。虚拟鼠标失败的错误信息也会带上这条降级指引。
 - **边界**：虚拟事件投递支持 Windows、macOS 与 Linux/X11（其他平台或 Linux Wayland 直接报错，不静默退回真实鼠标）；投递的是窗口消息 / 定向 CGEvent / XSendEvent 合成事件而非系统硬件输入，部分依赖真实输入队列的程序（独占全屏游戏、管理员权限窗口、UWP/受保护进程、忽略合成事件的 X11 工具包等）可能不响应；需要真实键盘焦点时请配合 `vp_type` / `vp_key`，它们仍作用于当前焦点控件。
 
 ### 无障碍树：视觉之外的语义快照（V1.8 起，V1.9 接入 Linux AT-SPI）
@@ -89,8 +89,8 @@ V1.3 起授权只有三态：`unauthorized` / `pending-persistent` / `persistent
 | `vp_mouse_drag` | 用虚拟鼠标从起点拖拽到终点（按下→分步移动→抬起；不移动真实指针；需持续授权）。 |
 | `vp_mouse_scroll` | 用虚拟鼠标滚动滚轮（行/像素，不移动真实指针；需持续授权）。 |
 | `vp_mouse_state` | 只读查询虚拟鼠标位置、屏幕几何与平台支持。 |
-| `vp_click` | 【真实鼠标】按绝对物理坐标点击（内部换算逻辑坐标，会移动真实指针，需持续授权；默认改用 `vp_mouse_click`）。 |
-| `vp_click_relative` | 【真实鼠标】在差分区域的网格图内按相对百分比点击（会移动真实指针；默认改用 `vp_mouse_click_relative`）。 |
+| `vp_click` | 【真实鼠标·降级方案】按绝对物理坐标点击（内部换算逻辑坐标，会移动真实指针，需持续授权；默认用 `vp_mouse_click`，仅用户明确要求或虚拟鼠标失败时降级使用）。 |
+| `vp_click_relative` | 【真实鼠标·降级方案】在差分区域的网格图内按相对百分比点击（会移动真实指针；默认用 `vp_mouse_click_relative`，仅用户明确要求或虚拟鼠标失败时降级使用）。 |
 | `vp_type` | 在当前焦点输入一段文本（Unicode 直注，中英文通吃；按 40 码点分块、每块前复核授权，急停最多只多落一块；**绝不自动回车**；需持续授权）。 |
 | `vp_key` | 发送一次按键或组合键（enter / tab / esc / ctrl+c）；**回车只能由它触发**；需持续授权。 |
 | `vp_request_auth` | 请求人类开启持续授权（仅 `mode='persistent'`），经宿主问答卡片等待确认。 |
@@ -166,7 +166,7 @@ DSH_HOME=<DSH_HOME> dsh plugin --profile web add file:<绝对路径>/dsh-copilot
 
 ## 限制与边界
 
-- **输入能力边界**：键盘输入（`vp_type` 文本 / `vp_key` 按键与组合键）；鼠标侧虚拟鼠标支持移动、单击/双击、拖拽、滚轮（`vp_mouse_*`），真实鼠标工具 `vp_click` 仍只有单击。键盘只作用于**当前焦点控件**，模型无法自己「在地址栏输入」前必须先用鼠标点中输入框。
+- **输入能力边界**：键盘输入（`vp_type` 文本 / `vp_key` 按键与组合键）；鼠标侧虚拟鼠标支持移动、单击/双击、拖拽、滚轮（`vp_mouse_*`），真实鼠标降级工具 `vp_click` / `vp_click_relative` 仍只有单击。键盘只作用于**当前焦点控件**，模型无法自己「在地址栏输入」前必须先用鼠标点中输入框。
 - **无障碍树边界**：`vp_a11y_tree` 支持 Windows（UI Automation）、macOS（AXUIElement，需辅助功能权限与 Xcode Command Line Tools）与 Linux（AT-SPI，需 `python3-pyatspi` + `at-spi2-core` 并启用辅助功能）；只读快照，不直接执行控件动作（用节点 `center` 配合虚拟鼠标点击）；自绘界面/游戏节点少；WinForms 经 MSAA 桥接时 ControlType 多为 Pane，已按窗口类名保守推断；Linux 上 AT-SPI 坐标为屏幕像素（HiDPI/Wayland 缩放环境下可能与物理像素不一致）。
 - **失败只降级、不外抛**：工具定义或注册阶段失败（dsh-tools 换了签名、工具重名、schema 被宿主驳回）只记录一行日志并跳过，其余工具照常注册；热键初始化全程 try/catch，失败时 `hotkeyAvailable:false` 并按 Fail-Closed 收回授权。插件不会把异常抛给宿主，也不会在宿主启动路径上加载原生模块。
 - **输入法干扰**：中文输入法会吞掉扫描码注入的字母键（按下不落字，要到下一次 Enter 才吐幽灵字符）。插件已对无修饰键的字符键改走 Unicode 直注绕开它，但用户在输入法里挂着的组合串仍会被 `vp_key enter` 一起提交。

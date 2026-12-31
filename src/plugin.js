@@ -31,7 +31,8 @@ const AGENT_PROTOCOL =
   '读无障碍树（角色/名称/值/物理像素 center 坐标），再配合视觉确认。' +
   '2. 行动（Act）：默认使用虚拟鼠标工具（vp_mouse_move / vp_mouse_click / vp_mouse_click_relative / ' +
   'vp_mouse_drag / vp_mouse_scroll）操作目标——虚拟光标独立存在于插件内，不会移动用户电脑上的真实鼠标指针。' +
-  'vp_click / vp_click_relative 会驱动真实系统鼠标，除非用户明确要求，否则不要使用。' +
+  'vp_click / vp_click_relative 是真实鼠标降级方案：会驱动真实系统鼠标；仅当用户明确要求，' +
+  '或虚拟鼠标投递失败/目标界面明显不响应（如点击后无变化、合成事件被忽略）且已向用户说明时，才改用它们，并在 thought 里标明是降级到真实鼠标。' +
   '3. 等待（Wait）：点击后必须立刻调用 vp_wait_change，确认界面给出了反馈。' +
   '4. 验证（Verify）：结合 wait_change 的返回结果（变化区域、超时），判断是否达到了本步目标；' +
   '注意 coverage 低不代表界面没变——相同底色的元素位移或扩展可能覆盖率极低但布局已巨变，' +
@@ -172,8 +173,9 @@ const CLICK_DESCRIPTION =
   '与 vp_screenshot 返回图像的坐标系一致。' +
   '内部会除以主屏 scaleFactor 换算成逻辑坐标再注入鼠标，调用方不要自己换算。' +
   '坐标越界会直接抛错，不会静默夹到边界。' +
-  '【真实鼠标】本工具会移动用户电脑上的真实系统指针；模型默认应改用虚拟鼠标工具 vp_mouse_click，' +
-  '除非用户明确要求使用真实鼠标，否则不要调用本工具。' +
+  '【真实鼠标·降级方案】本工具会移动用户电脑上的真实系统指针；默认应使用虚拟鼠标工具 vp_mouse_click。' +
+  '仅当用户明确要求使用真实鼠标，或虚拟鼠标投递失败/目标界面明显不响应且已向用户说明时，' +
+  '才作为降级方案调用本工具，并在 thought 里说明这是降级到真实鼠标。' +
   '调用前必须处于持续授权（persistent）：由用户按 Shift+Space 开启，' +
   "或调用 vp_request_auth(mode='persistent') 请求人类确认。未授权时会直接抛错，不会弹卡片。" +
   'MVP 阶段仅支持单击：不支持拖拽、滚轮、双击；键盘输入请用 vp_type / vp_key。' +
@@ -183,8 +185,9 @@ const CLICK_DESCRIPTION =
 
 const CLICK_RELATIVE_DESCRIPTION =
   '在某个差分区域内部按相对位置点击，不需要自己计算全局像素坐标。' +
-  '【真实鼠标】本工具会移动用户电脑上的真实系统指针；模型默认应改用虚拟鼠标工具 vp_mouse_click_relative，' +
-  '除非用户明确要求使用真实鼠标，否则不要调用本工具。' +
+  '【真实鼠标·降级方案】本工具会移动用户电脑上的真实系统指针；默认应使用虚拟鼠标工具 vp_mouse_click_relative。' +
+  '仅当用户明确要求使用真实鼠标，或虚拟鼠标投递失败/目标界面明显不响应且已向用户说明时，' +
+  '才作为降级方案调用本工具，并在 thought 里说明这是降级到真实鼠标。' +
   'shotId 用 vp_screenshot_diff / vp_wait_change 返回的 currentShotId；index 是 regions 数组里的 1-based 序号。' +
   'xPercent/yPercent 是 0.0~1.0 的相对位置：0 表示区域左/上边缘，1 表示右/下边缘。' +
   '建议先看该区域的 gridPath：那是按面积自适应放大的网格图（倍数见 regions[].gridScale），横向/纵向每一小格 = 20 物理像素，' +

@@ -44,11 +44,17 @@ function defaultVirtualInput() {
   }
 }
 
+// 真实鼠标降级指引：虚拟鼠标失败/不可用时，模型可经用户知情同意改用 vp_click / vp_click_relative。
+const REAL_MOUSE_FALLBACK_HINT =
+  '若目标界面无法用虚拟鼠标操作，且已向用户说明（在 thought 中告知），可改用真实鼠标工具 ' +
+  'vp_click / vp_click_relative 作为降级方案（会移动真实系统指针）'
+
 function assertSupported(tool, input) {
   if (!input.supported) {
     throw new Error(
       `${tool}: 虚拟鼠标的系统事件投递支持 Windows、macOS 与 Linux/X11；` +
-      `当前平台 ${process.platform} 或会话不支持（Linux Wayland 无定向投递），不会退回移动真实鼠标`,
+      `当前平台 ${process.platform} 或会话不支持（Linux Wayland 无定向投递），不会自动退回移动真实鼠标。` +
+      REAL_MOUSE_FALLBACK_HINT,
     )
   }
 }
@@ -123,7 +129,7 @@ function logDispatchFailure(tool, grant, error) {
   logState('actionDenied', 'tool', grant.state, getStatus().state, {
     tool, reason: '虚拟事件投递失败', detail,
   })
-  throw new Error(`${tool}: 虚拟鼠标事件投递失败：${detail}`)
+  throw new Error(`${tool}: 虚拟鼠标事件投递失败：${detail}。${REAL_MOUSE_FALLBACK_HINT}`)
 }
 
 /**
