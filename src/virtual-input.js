@@ -14,21 +14,35 @@
 // macOS 除以 scaleFactor 换算成逻辑点后交给 CGEvent。
 
 import { execFile, spawn } from 'node:child_process'
-import { existsSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
 
-export const VIRTUAL_INPUT_SUPPORTED_PLATFORM = process.platform === 'win32' || process.platform === 'darwin'
-
-/** 当前平台是否支持虚拟输入投递（Windows 或 macOS）。 */
-export function isVirtualInputSupported() {
-  return process.platform === 'win32' || process.platform === 'darwin'
+/**
+ * Linux 虚拟鼠标仅支持 X11 会话（XSendEvent 定向投递）。
+ * - Wayland 会话（XDG_SESSION_TYPE=wayland）没有全局定向鼠标事件投递，返回 false；
+ * - 没有 DISPLAY（纯 Wayland / 无图形会话）返回 false；
+ * - X11（含未设置 XDG_SESSION_TYPE 的 Xorg 会话）返回 true。
+ */
+export function isLinuxX11Session(env = process.env) {
+  if (typeof env?.DISPLAY !== 'string' || env.DISPLAY.trim() === '') return false
+  if (env.XDG_SESSION_TYPE === 'wayland') return false
+  return true
 }
 
-const UNSUPPORTED_HINT = '虚拟鼠标的系统事件投递目前仅支持 Windows 与 macOS'
+/** 当前平台/会话是否支持虚拟输入投递（Windows、macOS 或 Linux/X11）。 */
+export function isVirtualInputSupported(env = process.env) {
+  if (process.platform === 'win32' || process.platform === 'darwin') return true
+  if (process.platform === 'linux') return isLinuxX11Session(env)
+  return false
+}
+
+export const VIRTUAL_INPUT_SUPPORTED_PLATFORM = isVirtualInputSupported()
+
+const UNSUPPORTED_HINT = '虚拟鼠标的系统事件投递支持 Windows、macOS 与 Linux/X11'
 
 // ============================================================================
 // 公共：物理像素 → macOS 逻辑点 + 助手命令行参数构造（纯函数，可跨平台测试）
@@ -762,6 +776,409 @@ function callMac(command, params, timeoutMs) {
 }
 
 // ============================================================================
+// Linux/X11：C 助手 + XSendEvent 定向投递（不移动真实指针）
+// ============================================================================
+
+const LINUX_MOUSE_VERSION = 'v1'
+const LINUX_MOUSE_SOURCE_PATH = join(tmpdir(), `vision-pilot-virtual-input-linux-${LINUX_MOUSE_VERSION}.c`)
+const LINUX_MOUSE_BINARY_PATH = join(tmpdir(), `vision-pilot-virtual-input-linux-${LINUX_MOUSE_VERSION}`)
+
+const LINUX_MOUSE_HINT =
+  'Linux 虚拟鼠标需要 C 编译器（cc/gcc/clang）与 libX11 开发头文件：' +
+  'Debian/Ubuntu 可执行 sudo apt install build-essential libx11-dev'
+
+const LINUX_UNSUPPORTED_HINT =
+  'Linux 虚拟鼠标目前仅支持 X11 会话（XSendEvent 定向投递，不移动真实鼠标指针）；' +
+  'Wayland 或无 DISPLAY 时不可用，不会退回移动真实鼠标'
+
+/** 构造 Linux X11 助手的命令行参数（坐标为物理像素，直接传）。 */
+export function buildLinuxMouseArgs(command, params = {}) {
+  const p = (value) => String(Math.round(value))
+  switch (command) {
+    case 'move':
+      return ['mouse', 'move', p(params.x), p(params.y)]
+    case 'click':
+      return [
+        'mouse', 'click', p(params.x), p(params.y),
+        String(params.button ?? 0), String(params.count ?? 1),
+      ]
+    case 'drag':
+      return [
+        'mouse', 'drag', p(params.fromX), p(params.fromY), p(params.toX), p(params.toY),
+        String(params.button ?? 0), String(params.durationMs ?? 200),
+      ]
+    case 'scroll':
+      return [
+        'mouse', 'scroll', p(params.x), p(params.y),
+        String(params.vertical ?? 0), String(params.horizontal ?? 0), String(params.unit ?? 0),
+      ]
+    default:
+      throw new Error(`buildLinuxMouseArgs: 未知命令 ${command}`)
+  }
+}
+
+/** 解析 Linux 助手 stdout：`OK window=0x1234 name=标题`。 */
+export function parseLinuxMouseResponse(stdout) {
+  const line = String(stdout ?? '').split('\n').map((s) => s.trim()).filter((s) => s !== '').pop()
+  if (line === undefined || !line.startsWith('OK')) {
+    throw new Error('Linux 虚拟鼠标助手返回了无法解析的结果')
+  }
+  const winMatch = /window=(0x[0-9a-fA-F]+|\d+)/.exec(line)
+  const name = /name=(.*)$/.exec(line)?.[1]?.trim() ?? ''
+  return {
+    ok: true,
+    ...(winMatch ? { hwnd: Number.parseInt(winMatch[1], winMatch[1].startsWith('0x') ? 16 : 10) } : {}),
+    class: 'X11',
+    title: name,
+  }
+}
+
+const LINUX_MOUSE_SOURCE = String.raw`
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static Display *dpy = NULL;
+static Window root = None;
+
+static int ignore_x_error(Display *display, XErrorEvent *event) {
+  (void)display;
+  (void)event;
+  return 0;
+}
+
+static void fail(const char *message) {
+  fprintf(stderr, "%s\n", message);
+  exit(2);
+}
+
+static Window window_at(int x, int y) {
+  Window win = root;
+  for (int depth = 0; depth < 64; depth++) {
+    Window child = None;
+    int local_x = 0;
+    int local_y = 0;
+    if (!XTranslateCoordinates(dpy, root, win, x, y, &local_x, &local_y, &child)) break;
+    if (child == None) break;
+    win = child;
+  }
+  return win;
+}
+
+static Window toplevel_of(Window win) {
+  Window current = win;
+  for (int i = 0; i < 64; i++) {
+    Window root_return = None;
+    Window parent_return = None;
+    Window *children = NULL;
+    unsigned int count = 0;
+    if (!XQueryTree(dpy, current, &root_return, &parent_return, &children, &count)) break;
+    if (children != NULL) XFree(children);
+    if (parent_return == None || parent_return == root) break;
+    current = parent_return;
+  }
+  return current;
+}
+
+static void focus_window(Window target) {
+  Window top = toplevel_of(target);
+  XSetInputFocus(dpy, top, RevertToParent, CurrentTime);
+}
+
+static void send_button(Window target, int type, unsigned int button, unsigned int state, int x, int y) {
+  int local_x = 0;
+  int local_y = 0;
+  Window child = None;
+  XTranslateCoordinates(dpy, root, target, x, y, &local_x, &local_y, &child);
+  XEvent event;
+  memset(&event, 0, sizeof(event));
+  event.xbutton.type = type;
+  event.xbutton.display = dpy;
+  event.xbutton.window = target;
+  event.xbutton.root = root;
+  event.xbutton.subwindow = None;
+  event.xbutton.time = CurrentTime;
+  event.xbutton.x = local_x;
+  event.xbutton.y = local_y;
+  event.xbutton.x_root = x;
+  event.xbutton.y_root = y;
+  event.xbutton.state = state;
+  event.xbutton.button = button;
+  event.xbutton.same_screen = True;
+  XSendEvent(dpy, target, False, 0, &event);
+  XFlush(dpy);
+}
+
+static void send_motion(Window target, unsigned int state, int x, int y) {
+  int local_x = 0;
+  int local_y = 0;
+  Window child = None;
+  XTranslateCoordinates(dpy, root, target, x, y, &local_x, &local_y, &child);
+  XEvent event;
+  memset(&event, 0, sizeof(event));
+  event.xmotion.type = MotionNotify;
+  event.xmotion.display = dpy;
+  event.xmotion.window = target;
+  event.xmotion.root = root;
+  event.xmotion.subwindow = None;
+  event.xmotion.time = CurrentTime;
+  event.xmotion.x = local_x;
+  event.xmotion.y = local_y;
+  event.xmotion.x_root = x;
+  event.xmotion.y_root = y;
+  event.xmotion.state = state;
+  event.xmotion.is_hint = NotifyNormal;
+  event.xmotion.same_screen = True;
+  XSendEvent(dpy, target, False, 0, &event);
+  XFlush(dpy);
+}
+
+static unsigned int x_button_for(int button_index) {
+  if (button_index == 1) return 3;
+  if (button_index == 2) return 2;
+  return 1;
+}
+
+static unsigned int x_mask_for(int button_index) {
+  if (button_index == 1) return Button3Mask;
+  if (button_index == 2) return Button2Mask;
+  return Button1Mask;
+}
+
+static void click_at(int x, int y, int button_index, int count) {
+  Window target = window_at(x, y);
+  focus_window(target);
+  unsigned int xbutton = x_button_for(button_index);
+  send_motion(target, 0, x, y);
+  send_button(target, ButtonPress, xbutton, 0, x, y);
+  send_button(target, ButtonRelease, xbutton, 0, x, y);
+  if (count >= 2) {
+    usleep(60000);
+    send_button(target, ButtonPress, xbutton, 0, x, y);
+    send_button(target, ButtonRelease, xbutton, 0, x, y);
+  }
+}
+
+static void drag_from_to(int from_x, int from_y, int to_x, int to_y, int button_index, int duration_ms) {
+  Window target = window_at(from_x, from_y);
+  focus_window(target);
+  unsigned int xbutton = x_button_for(button_index);
+  unsigned int mask = x_mask_for(button_index);
+  send_motion(target, 0, from_x, from_y);
+  send_button(target, ButtonPress, xbutton, 0, from_x, from_y);
+  int steps = duration_ms / 16;
+  if (steps < 1) steps = 1;
+  if (steps > 60) steps = 60;
+  int delay_us = steps > 1 ? (duration_ms * 1000) / steps : 0;
+  for (int i = 1; i <= steps; i++) {
+    double t = (double)i / (double)steps;
+    int sx = (int)(from_x + (to_x - from_x) * t + 0.5);
+    int sy = (int)(from_y + (to_y - from_y) * t + 0.5);
+    send_motion(target, mask, sx, sy);
+    if (delay_us > 0 && i < steps) usleep((useconds_t)delay_us);
+  }
+  send_button(target, ButtonRelease, xbutton, 0, to_x, to_y);
+}
+
+static int wheel_steps(int delta, int unit) {
+  if (delta == 0) return 0;
+  int steps;
+  if (unit == 0) steps = abs(delta);
+  else steps = (abs(delta) + 119) / 120;
+  if (steps < 1) steps = 1;
+  if (steps > 50) steps = 50;
+  return delta > 0 ? steps : -steps;
+}
+
+static void wheel_button(Window target, int button, int steps, int x, int y) {
+  int count = abs(steps);
+  for (int i = 0; i < count; i++) {
+    send_button(target, ButtonPress, (unsigned int)button, 0, x, y);
+    send_button(target, ButtonRelease, (unsigned int)button, 0, x, y);
+  }
+}
+
+static void scroll_at(int x, int y, int vertical, int horizontal, int unit) {
+  Window target = window_at(x, y);
+  send_motion(target, 0, x, y);
+  int vsteps = wheel_steps(vertical, unit);
+  int hsteps = wheel_steps(horizontal, unit);
+  if (vsteps > 0) wheel_button(target, 4, vsteps, x, y);
+  else if (vsteps < 0) wheel_button(target, 5, vsteps, x, y);
+  if (hsteps > 0) wheel_button(target, 7, hsteps, x, y);
+  else if (hsteps < 0) wheel_button(target, 6, hsteps, x, y);
+}
+
+static void print_ok(Window target) {
+  Window top = toplevel_of(target);
+  char *name = NULL;
+  char *chosen = NULL;
+  if (XFetchName(dpy, target, &name) && name != NULL && name[0] != '\0') {
+    chosen = name;
+  } else {
+    if (name != NULL) { XFree(name); name = NULL; }
+    if (XFetchName(dpy, top, &name) && name != NULL) chosen = name;
+  }
+  printf("OK window=0x%lx name=", (unsigned long)target);
+  if (chosen != NULL) {
+    for (const char *p = chosen; *p; p++) {
+      char c = *p;
+      if (c == '\n' || c == '\r') c = ' ';
+      fputc(c, stdout);
+    }
+  }
+  fputc('\n', stdout);
+  fflush(stdout);
+  if (name != NULL) XFree(name);
+}
+
+int main(int argc, char **argv) {
+  if (argc < 3) fail("missing command");
+  dpy = XOpenDisplay(NULL);
+  if (dpy == NULL) fail("no-display");
+  XSetErrorHandler(ignore_x_error);
+  root = DefaultRootWindow(dpy);
+  const char *cmd = argv[2];
+  if (strcmp(cmd, "move") == 0) {
+    if (argc < 5) fail("move needs x y");
+    int x = atoi(argv[3]);
+    int y = atoi(argv[4]);
+    Window target = window_at(x, y);
+    send_motion(target, 0, x, y);
+    print_ok(target);
+  } else if (strcmp(cmd, "click") == 0) {
+    if (argc < 7) fail("click needs x y button count");
+    int x = atoi(argv[3]);
+    int y = atoi(argv[4]);
+    int button = atoi(argv[5]);
+    int count = atoi(argv[6]);
+    Window target = window_at(x, y);
+    click_at(x, y, button, count);
+    print_ok(target);
+  } else if (strcmp(cmd, "drag") == 0) {
+    if (argc < 9) fail("drag needs fromX fromY toX toY button durationMs");
+    int from_x = atoi(argv[3]);
+    int from_y = atoi(argv[4]);
+    int to_x = atoi(argv[5]);
+    int to_y = atoi(argv[6]);
+    int button = atoi(argv[7]);
+    int duration_ms = atoi(argv[8]);
+    Window target = window_at(from_x, from_y);
+    drag_from_to(from_x, from_y, to_x, to_y, button, duration_ms);
+    print_ok(target);
+  } else if (strcmp(cmd, "scroll") == 0) {
+    if (argc < 8) fail("scroll needs x y vertical horizontal unit");
+    int x = atoi(argv[3]);
+    int y = atoi(argv[4]);
+    int vertical = atoi(argv[5]);
+    int horizontal = atoi(argv[6]);
+    int unit = atoi(argv[7]);
+    Window target = window_at(x, y);
+    scroll_at(x, y, vertical, horizontal, unit);
+    print_ok(target);
+  } else {
+    fail("unknown command");
+  }
+  XCloseDisplay(dpy);
+  return 0;
+}
+`
+
+let linuxBuildPromise = null
+
+function needsLinuxBuild() {
+  if (!existsSync(LINUX_MOUSE_BINARY_PATH)) return true
+  if (!existsSync(LINUX_MOUSE_SOURCE_PATH)) return false
+  try {
+    return statSync(LINUX_MOUSE_BINARY_PATH).mtimeMs < statSync(LINUX_MOUSE_SOURCE_PATH).mtimeMs
+  } catch {
+    return true
+  }
+}
+
+async function ensureLinuxBinary() {
+  if (process.platform !== 'linux') {
+    throw new Error(`${UNSUPPORTED_HINT}（当前平台 ${process.platform}）；不会退回移动真实鼠标`)
+  }
+  if (linuxBuildPromise !== null) return await linuxBuildPromise
+  linuxBuildPromise = (async () => {
+    let sourceChanged = true
+    try {
+      sourceChanged = readFileSync(LINUX_MOUSE_SOURCE_PATH, 'utf8') !== LINUX_MOUSE_SOURCE
+    } catch {
+      sourceChanged = true
+    }
+    if (sourceChanged) writeFileSync(LINUX_MOUSE_SOURCE_PATH, LINUX_MOUSE_SOURCE, 'utf8')
+    if (needsLinuxBuild()) {
+      const compilers = ['cc', 'gcc', 'clang']
+      let compilerSeen = false
+      for (const compiler of compilers) {
+        try {
+          await execFileAsync(
+            compiler,
+            ['-O2', '-o', LINUX_MOUSE_BINARY_PATH, LINUX_MOUSE_SOURCE_PATH, '-lX11'],
+            { timeout: 60000 },
+          )
+          compilerSeen = true
+          return LINUX_MOUSE_BINARY_PATH
+        } catch (error) {
+          if (error?.code === 'ENOENT') continue
+          compilerSeen = true
+          const stderr = typeof error?.stderr === 'string' ? error.stderr.trim() : ''
+          throw new Error(
+            `Linux 虚拟鼠标助手编译失败${stderr === '' ? '' : `：${stderr}`}。${LINUX_MOUSE_HINT}`,
+          )
+        }
+      }
+      if (!compilerSeen) {
+        throw new Error(`找不到 C 编译器（cc/gcc/clang）。${LINUX_MOUSE_HINT}`)
+      }
+      throw new Error(`Linux 虚拟鼠标助手编译失败。${LINUX_MOUSE_HINT}`)
+    }
+    return LINUX_MOUSE_BINARY_PATH
+  })()
+  try {
+    return await linuxBuildPromise
+  } catch (error) {
+    linuxBuildPromise = null
+    throw error
+  }
+}
+
+async function linuxCall(command, params, timeoutMs) {
+  if (process.platform !== 'linux') {
+    throw new Error(`${UNSUPPORTED_HINT}（当前平台 ${process.platform}）；不会退回移动真实鼠标`)
+  }
+  if (!isLinuxX11Session()) {
+    throw new Error(LINUX_UNSUPPORTED_HINT)
+  }
+  const binary = await ensureLinuxBinary()
+  const args = buildLinuxMouseArgs(command, params)
+  let stdout
+  try {
+    const result = await execFileAsync(binary, args, { timeout: timeoutMs })
+    stdout = typeof result.stdout === 'string' ? result.stdout : result.stdout.toString('utf8')
+  } catch (error) {
+    const stderr = error?.stderr === undefined
+      ? ''
+      : (typeof error.stderr === 'string' ? error.stderr : error.stderr.toString('utf8')).trim()
+    if (/no-display/.test(stderr)) {
+      throw new Error('Linux 虚拟鼠标无法连接 X11 DISPLAY（XOpenDisplay 失败）；不会退回移动真实鼠标')
+    }
+    if (error?.killed === true) {
+      throw new Error(`Linux 虚拟鼠标助手执行超时（${timeoutMs}ms）`)
+    }
+    throw new Error(
+      `Linux 虚拟鼠标助手执行失败${stderr === '' ? `：${error?.message ?? String(error)}` : `：${stderr}`}`,
+    )
+  }
+  return parseLinuxMouseResponse(stdout)
+}
+
+// ============================================================================
 // 公共 API：按平台分流。坐标入参统一为物理像素 + scaleFactor。
 // ============================================================================
 
@@ -769,6 +1186,9 @@ function callMac(command, params, timeoutMs) {
 export async function virtualHover(x, y, scaleFactor = 1) {
   if (process.platform === 'darwin') {
     return await callMac('move', { x, y, scaleFactor })
+  }
+  if (process.platform === 'linux') {
+    return await linuxCall('move', { x, y }, DEFAULT_TIMEOUT_MS)
   }
   return await winCall({ cmd: 'move', x, y })
 }
@@ -778,6 +1198,9 @@ export async function virtualClick({ x, y, button = 0, count = 1, activate = tru
   if (process.platform === 'darwin') {
     return await callMac('click', { x, y, button, count, scaleFactor })
   }
+  if (process.platform === 'linux') {
+    return await linuxCall('click', { x, y, button, count }, DEFAULT_TIMEOUT_MS)
+  }
   return await winCall({ cmd: 'click', x, y, button, count, activate: activate ? 1 : 0 })
 }
 
@@ -785,6 +1208,9 @@ export async function virtualClick({ x, y, button = 0, count = 1, activate = tru
 export async function virtualDrag({ fromX, fromY, toX, toY, button = 0, durationMs = 200, scaleFactor = 1 }) {
   if (process.platform === 'darwin') {
     return await callMac('drag', { fromX, fromY, toX, toY, button, durationMs, scaleFactor }, DRAG_TIMEOUT_BASE_MS + durationMs)
+  }
+  if (process.platform === 'linux') {
+    return await linuxCall('drag', { fromX, fromY, toX, toY, button, durationMs }, DRAG_TIMEOUT_BASE_MS + durationMs)
   }
   return await winCall(
     { cmd: 'drag', fromX, fromY, toX, toY, button, durationMs },
@@ -796,6 +1222,9 @@ export async function virtualDrag({ fromX, fromY, toX, toY, button = 0, duration
 export async function virtualScroll({ x, y, vertical = 0, horizontal = 0, unit = 0, scaleFactor = 1 }) {
   if (process.platform === 'darwin') {
     return await callMac('scroll', { x, y, vertical, horizontal, unit, scaleFactor })
+  }
+  if (process.platform === 'linux') {
+    return await linuxCall('scroll', { x, y, vertical, horizontal, unit }, DEFAULT_TIMEOUT_MS)
   }
   return await winCall({ cmd: 'scroll', x, y, vertical, horizontal, unit })
 }

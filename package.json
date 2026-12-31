@@ -1,7 +1,7 @@
 {
   "name": "dsh-copilot-vision",
-  "version": "1.8.0",
-  "description": "为 DSH（DeepSeek Harness）打造的本地桌面 Computer Use 增强插件（Windows 完整验证，macOS 与 Linux/X11 已接入）：纯 JS 视觉差分、网格位置编码、键盘注入、独立于真实指针的虚拟鼠标（Windows/macOS，移动/点击/双击/拖拽/滚轮/相对点击）、无障碍树（Windows UI Automation / macOS AXUIElement 语义快照）、语义级记忆压缩、长程任务闭环与人机共驾授权。",
+  "version": "1.9.0",
+  "description": "为 DSH（DeepSeek Harness）打造的本地桌面 Computer Use 增强插件（Windows 完整验证，macOS 与 Linux/X11 已接入）：纯 JS 视觉差分、网格位置编码、键盘注入、独立于真实指针的虚拟鼠标（Windows/macOS/Linux-X11，移动/点击/双击/拖拽/滚轮/相对点击）、无障碍树（Windows UI Automation / macOS AXUIElement / Linux AT-SPI 语义快照）、语义级记忆压缩、长程任务闭环与人机共驾授权。",
   "main": "./src/index.js",
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1"

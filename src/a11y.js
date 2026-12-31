@@ -454,6 +454,7 @@ static AXUIElementRef copy_window_for_point(AXUIElementRef app, double x, double
     CFIndex n = CFArrayGetCount((CFArrayRef)windows);
     for (CFIndex i = 0; i < n; i++) {
       AXUIElementRef w = (AXUIElementRef)CFArrayGetValueAtIndex((CFArrayRef)windows, i);
+      if (w == NULL) continue;
       Rect r = copy_rect(w);
       if (rect_contains(r, x, y)) {
         result = w;
@@ -478,8 +479,11 @@ static AXUIElementRef copy_first_window(AXUIElementRef app) {
   AXUIElementRef result = NULL;
   CFTypeRef windows = copy_attr(app, kAXWindowsAttribute);
   if (windows != NULL && CFGetTypeID(windows) == CFArrayGetTypeID() && CFArrayGetCount((CFArrayRef)windows) > 0) {
-    result = (AXUIElementRef)CFArrayGetValueAtIndex((CFArrayRef)windows, 0);
-    CFRetain(result);
+    AXUIElementRef w = (AXUIElementRef)CFArrayGetValueAtIndex((CFArrayRef)windows, 0);
+    if (w != NULL) {
+      result = w;
+      CFRetain(result);
+    }
   }
   if (windows != NULL) CFRelease(windows);
   return result;
@@ -507,6 +511,7 @@ int main(int argc, char **argv) {
     if (err != kAXErrorSuccess || at == NULL) fail("no-window");
     AXUIElementGetPid(at, &pid);
     app = AXUIElementCreateApplication(pid);
+    if (app == NULL) fail("no-window");
     root = copy_window_for_point(app, x, y);
     if (root == NULL) root = copy_focused_window(app);
     if (root == NULL) { root = at; CFRetain(root); }
@@ -538,6 +543,7 @@ int main(int argc, char **argv) {
       pid = front_pid;
       app = AXUIElementCreateApplication(pid);
     }
+    if (app == NULL) fail("no-window");
     if (pid == 0) AXUIElementGetPid(app, &pid);
     root = copy_focused_window(app);
     if (root == NULL) root = copy_first_window(app);
@@ -635,8 +641,7 @@ export function buildMacA11yArgs(options) {
   ]
 }
 
-/** 解析 mac 助手 stdout 的 JSON（取最后一行可解析对象）。 */
-export function parseMacA11yOutput(stdout) {
+function parseNodeJsonOutput(stdout, label) {
   const lines = String(stdout ?? '').split('\n').map((line) => line.trim()).filter((line) => line !== '')
   for (let i = lines.length - 1; i >= 0; i--) {
     try {
@@ -646,14 +651,21 @@ export function parseMacA11yOutput(stdout) {
       // 继续向前找
     }
   }
-  throw new Error('macOS 无障碍树助手返回了无法解析的结果')
+  throw new Error(`${label}返回了无法解析的结果`)
 }
 
-/**
- * 把 mac 助手返回的逻辑点结果归一化成工具统一格式：
- * ref 重新编号 e1..，bounds/center 全部换算为物理像素。
- */
-export function normalizeMacA11yResult(parsed, { options, scaleFactor }) {
+/** 解析 mac 助手 stdout 的 JSON（取最后一行可解析对象）。 */
+export function parseMacA11yOutput(stdout) {
+  return parseNodeJsonOutput(stdout, 'macOS 无障碍树助手')
+}
+
+/** 解析 Linux AT-SPI 助手 stdout 的 JSON。 */
+export function parseLinuxA11yOutput(stdout) {
+  return parseNodeJsonOutput(stdout, 'Linux 无障碍树助手')
+}
+
+/** 通用归一化：ref 重新编号 e1..，bounds/center 按 scaleFactor 换算（Linux factor=1）。 */
+function normalizeA11yResult(parsed, { platform, options, scaleFactor }) {
   const windowBounds = macA11yBoundsToPhysical(
     parsed.window?.bounds ?? { x: 0, y: 0, width: 0, height: 0 },
     scaleFactor,
@@ -683,7 +695,7 @@ export function normalizeMacA11yResult(parsed, { options, scaleFactor }) {
     return out
   })
   return {
-    platform: 'darwin',
+    platform,
     source: options.mode,
     window: {
       title: String(parsed.window?.title ?? ''),
@@ -695,6 +707,19 @@ export function normalizeMacA11yResult(parsed, { options, scaleFactor }) {
     truncated: parsed.truncated === true,
     nodes,
   }
+}
+
+/**
+ * 把 mac 助手返回的逻辑点结果归一化成工具统一格式：
+ * ref 重新编号 e1..，bounds/center 全部换算为物理像素。
+ */
+export function normalizeMacA11yResult(parsed, { options, scaleFactor }) {
+  return normalizeA11yResult(parsed, { platform: 'darwin', options, scaleFactor })
+}
+
+/** Linux AT-SPI 助手已经返回屏幕像素坐标，归一化时乘以 1。 */
+export function normalizeLinuxA11yResult(parsed, { options }) {
+  return normalizeA11yResult(parsed, { platform: 'linux', options, scaleFactor: 1 })
 }
 
 let macBuildPromise = null
@@ -711,7 +736,7 @@ function needsMacBuild() {
 
 async function ensureMacA11yBinary() {
   if (process.platform !== 'darwin') {
-    throw new Error(`vp_a11y_tree: 无障碍树目前仅支持 Windows 与 macOS（当前平台 ${process.platform}）`)
+    throw new Error(`vp_a11y_tree: 无障碍树目前仅支持 Windows、macOS 与 Linux（当前平台 ${process.platform}）`)
   }
   if (macBuildPromise !== null) return await macBuildPromise
   macBuildPromise = (async () => {
@@ -805,8 +830,447 @@ async function macTreeAction(options) {
   return normalizeMacA11yResult(parsed, { options, scaleFactor })
 }
 
+// ============================================================================
+// Linux：AT-SPI（python3-pyatspi）无障碍树
+// ============================================================================
+
+const LINUX_HELPER_VERSION = 'v1'
+const LINUX_SCRIPT_PATH = join(tmpdir(), `vision-pilot-a11y-linux-${LINUX_HELPER_VERSION}.py`)
+const LINUX_TIMEOUT_MS = 30000
+
+const LINUX_DEP_HINT =
+  'Linux 无障碍树需要 python3 与 pyatspi：Debian/Ubuntu 可执行 sudo apt install python3-pyatspi at-spi2-core；' +
+  '同时需要在桌面设置中启用辅助功能（部分桌面需 org.a11y.Status.IsEnabled=true）'
+
+/** 构造 Linux AT-SPI 助手的命令行参数（AT-SPI 坐标本身是屏幕像素，直接传）。 */
+export function buildLinuxA11yArgs(options) {
+  const x = options.mode === 'point' ? Math.round(options.point.x) : 0
+  const y = options.mode === 'point' ? Math.round(options.point.y) : 0
+  return [
+    'a11y-tree',
+    options.mode,
+    String(x),
+    String(y),
+    String(options.maxDepth),
+    String(options.maxNodes),
+    options.includeOffscreen ? '1' : '0',
+  ]
+}
+
+export const LINUX_HELPER_SOURCE = String.raw`import sys
+import json
+
+try:
+    import pyatspi
+except Exception as exc:
+    message = str(exc)
+    if 'pyatspi' in message and ('No module' in message or 'not found' in message.lower()):
+        sys.stderr.write('no-pyatspi\n')
+    else:
+        sys.stderr.write('pyatspi-import-failed: ' + message + '\n')
+    sys.exit(3)
+
+ROLE_MAP = {
+    'push button': 'Button',
+    'button': 'Button',
+    'text': 'Text',
+    'label': 'Text',
+    'static': 'Text',
+    'heading': 'Text',
+    'entry': 'Edit',
+    'password text': 'Edit',
+    'text field': 'Edit',
+    'check box': 'CheckBox',
+    'radio button': 'RadioButton',
+    'combo box': 'ComboBox',
+    'menu item': 'MenuItem',
+    'menu': 'Menu',
+    'menu bar': 'MenuBar',
+    'frame': 'Window',
+    'window': 'Window',
+    'dialog': 'Window',
+    'alert': 'Window',
+    'file chooser': 'Window',
+    'panel': 'Pane',
+    'filler': 'Pane',
+    'scroll pane': 'Pane',
+    'viewport': 'Pane',
+    'list': 'List',
+    'list item': 'ListItem',
+    'tree': 'Tree',
+    'tree item': 'TreeItem',
+    'table': 'Table',
+    'table cell': 'DataItem',
+    'column header': 'HeaderItem',
+    'row header': 'HeaderItem',
+    'page tab': 'TabItem',
+    'page tab list': 'Tab',
+    'link': 'Hyperlink',
+    'tool bar': 'ToolBar',
+    'status bar': 'StatusBar',
+    'progress bar': 'ProgressBar',
+    'slider': 'Slider',
+    'spin button': 'Spinner',
+    'icon': 'Image',
+    'image': 'Image',
+    'document frame': 'Document',
+    'document web': 'Document',
+    'document text': 'Document',
+    'section': 'Group',
+    'grouping': 'Group',
+}
+
+def prop(obj, names, default=None):
+    for name in names:
+        try:
+            value = getattr(obj, name)
+        except Exception:
+            continue
+        if callable(value):
+            try:
+                value = value()
+            except Exception:
+                continue
+        if value is not None:
+            return value
+    return default
+
+def get_name(acc):
+    value = prop(acc, ['name', 'getName'], '')
+    return '' if value is None else str(value)[:300]
+
+def get_description(acc):
+    value = prop(acc, ['description', 'getDescription'], '')
+    return '' if value is None else str(value)[:300]
+
+def get_role_raw(acc):
+    value = prop(acc, ['getRoleName', 'roleName'], '')
+    if value:
+        return str(value)
+    try:
+        role_id = acc.getRole()
+        for attr in dir(pyatspi):
+            if attr.startswith('ROLE_') and getattr(pyatspi, attr) == role_id:
+                return attr[5:].replace('_', ' ')
+    except Exception:
+        pass
+    return ''
+
+def get_state_set(acc):
+    try:
+        return acc.getState()
+    except Exception:
+        return prop(acc, ['state'], None)
+
+def has_state(states, name):
+    if states is None:
+        return False
+    state = getattr(pyatspi, name, None)
+    if state is None:
+        return False
+    try:
+        return bool(states.contains(state))
+    except Exception:
+        return False
+
+def child_count(acc):
+    value = prop(acc, ['childCount', 'getChildCount'], 0)
+    try:
+        return int(value)
+    except Exception:
+        return 0
+
+def child_at(acc, index):
+    try:
+        return acc.getChildAtIndex(index)
+    except Exception:
+        try:
+            return acc[index]
+        except Exception:
+            return None
+
+def iter_children(acc):
+    count = child_count(acc)
+    for i in range(count):
+        child = child_at(acc, i)
+        if child is not None:
+            yield child
+
+def get_bounds(acc):
+    try:
+        component = acc.queryComponent()
+    except Exception:
+        return None
+    try:
+        ext = component.getExtents(pyatspi.DESKTOP_COORDS)
+    except Exception:
+        return None
+    if ext is None or len(ext) < 4:
+        return None
+    try:
+        return {
+            'x': int(round(float(ext[0]))),
+            'y': int(round(float(ext[1]))),
+            'width': int(round(float(ext[2]))),
+            'height': int(round(float(ext[3]))),
+        }
+    except Exception:
+        return None
+
+def get_value(acc, role):
+    try:
+        value_iface = acc.queryValue()
+        value = prop(value_iface, ['currentValue', 'getCurrentValue'], None)
+        if value is not None:
+            return str(value)[:200]
+    except Exception:
+        pass
+    if role == 'Edit':
+        try:
+            text_iface = acc.queryText()
+            count = prop(text_iface, ['characterCount', 'getCharacterCount'], 0)
+            if count and int(count) > 0 and hasattr(text_iface, 'getText'):
+                text = text_iface.getText(0, int(count))
+                if text:
+                    return str(text)[:200]
+        except Exception:
+            pass
+    return ''
+
+def get_attributes_id(acc):
+    try:
+        attrs = acc.getAttributes()
+    except Exception:
+        return ''
+    if not attrs:
+        return ''
+    if isinstance(attrs, dict):
+        for key in ('automation-id', 'automationId', 'id', 'html-id'):
+            value = attrs.get(key)
+            if value:
+                return str(value)[:120]
+        return ''
+    if isinstance(attrs, (list, tuple)):
+        for item in attrs:
+            text = str(item)
+            if ':' in text:
+                key, value = text.split(':', 1)
+                if key.strip().lower() in ('automation-id', 'automationid', 'id', 'html-id') and value:
+                    return value[:120]
+    return ''
+
+def get_pid(acc):
+    value = prop(acc, ['get_process_id', 'getProcessId', 'processId', 'process_id'], None)
+    try:
+        return int(value) if value is not None else 0
+    except Exception:
+        return 0
+
+def map_role(raw):
+    role = (raw or '').strip().lower()
+    if role in ROLE_MAP:
+        return ROLE_MAP[role]
+    if role == '':
+        return ''
+    return ''.join(part.capitalize() for part in role.split())
+
+def find_active_window(desktop):
+    apps = list(iter_children(desktop))
+    for app in apps:
+        for window in iter_children(app):
+            if has_state(get_state_set(window), 'STATE_ACTIVE'):
+                return window
+    for app in apps:
+        states = get_state_set(app)
+        if has_state(states, 'STATE_ACTIVE') or has_state(states, 'STATE_FOCUSED'):
+            windows = list(iter_children(app))
+            if windows:
+                return windows[0]
+    for app in apps:
+        windows = list(iter_children(app))
+        if windows:
+            return windows[0]
+    return None
+
+def window_for_point(desktop, x, y):
+    element = None
+    try:
+        component = desktop.queryComponent()
+        element = component.getAccessibleAtPoint(int(x), int(y), pyatspi.DESKTOP_COORDS)
+    except Exception:
+        element = None
+    if element is None:
+        try:
+            element = desktop.getAccessibleAtPoint(int(x), int(y), pyatspi.DESKTOP_COORDS)
+        except Exception:
+            element = None
+    if element is None:
+        return None
+    node = element
+    for _ in range(64):
+        parent = prop(node, ['parent', 'getParent'], None)
+        if parent is None:
+            break
+        parent_role = get_role_raw(parent).strip().lower()
+        if parent_role in ('application', 'desktop frame', 'desktop'):
+            break
+        node = parent
+    return node
+
+def collect(root, max_depth, max_nodes, include_offscreen):
+    nodes = []
+    state = {'truncated': False}
+
+    def walk(acc, depth):
+        if acc is None:
+            return
+        if len(nodes) >= max_nodes:
+            state['truncated'] = True
+            return
+        bounds = get_bounds(acc)
+        visible = bounds is not None and bounds['width'] > 0 and bounds['height'] > 0
+        if include_offscreen or visible:
+            role_raw = get_role_raw(acc)
+            role = map_role(role_raw)
+            name = get_name(acc) or get_description(acc)
+            value = get_value(acc, role)
+            if not name and role == 'Text':
+                name = value
+            states = get_state_set(acc)
+            enabled = True if states is None else has_state(states, 'STATE_ENABLED')
+            node = {
+                'depth': depth,
+                'role': role,
+                'name': name,
+                'enabled': bool(enabled),
+            }
+            automation_id = get_attributes_id(acc)
+            if automation_id:
+                node['automationId'] = automation_id
+            if value:
+                node['value'] = value
+            if bounds is not None:
+                node['bounds'] = bounds
+            if has_state(states, 'STATE_FOCUSED'):
+                node['focused'] = True
+            nodes.append(node)
+        if depth >= max_depth:
+            return
+        for child in iter_children(acc):
+            if len(nodes) >= max_nodes:
+                state['truncated'] = True
+                break
+            walk(child, depth + 1)
+
+    walk(root, 0)
+    return nodes, state['truncated']
+
+def main():
+    if len(sys.argv) < 8:
+        sys.stderr.write('usage: a11y-tree mode x y maxDepth maxNodes includeOffscreen\n')
+        return 2
+    mode = sys.argv[2]
+    x = float(sys.argv[3])
+    y = float(sys.argv[4])
+    max_depth = int(sys.argv[5])
+    max_nodes = int(sys.argv[6])
+    include_offscreen = sys.argv[7] == '1'
+    try:
+        desktop = pyatspi.Registry.getDesktop(0)
+    except Exception as exc:
+        sys.stderr.write('atspi-failed: ' + str(exc) + '\n')
+        return 3
+    if desktop is None:
+        sys.stderr.write('atspi-failed: desktop is None\n')
+        return 3
+    apps = list(iter_children(desktop))
+    if len(apps) == 0:
+        sys.stderr.write('no-bus-apps\n')
+        return 3
+    root = None
+    if mode == 'point':
+        root = window_for_point(desktop, x, y)
+        if root is None:
+            sys.stderr.write('no-window\n')
+            return 2
+    else:
+        root = find_active_window(desktop)
+        if root is None:
+            sys.stderr.write('no-window\n')
+            return 2
+    nodes, truncated = collect(root, max_depth, max_nodes, include_offscreen)
+    title = get_name(root)
+    class_name = map_role(get_role_raw(root))
+    if not title:
+        parent = prop(root, ['parent', 'getParent'], None)
+        if parent is not None:
+            title = get_name(parent)
+    bounds = get_bounds(root) or {'x': 0, 'y': 0, 'width': 0, 'height': 0}
+    result = {
+        'window': {
+            'title': title,
+            'className': class_name,
+            'pid': get_pid(root),
+            'bounds': bounds,
+        },
+        'nodes': nodes,
+        'truncated': truncated,
+    }
+    sys.stdout.write(json.dumps(result, ensure_ascii=False) + '\n')
+    sys.stdout.flush()
+    return 0
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        sys.stderr.write('atspi-failed: ' + str(exc) + '\n')
+        sys.exit(3)
+`
+
+async function linuxTreeAction(options) {
+  writeFileSync(LINUX_SCRIPT_PATH, LINUX_HELPER_SOURCE, 'utf8')
+  const argv = buildLinuxA11yArgs(options)
+  let stdout
+  try {
+    const result = await execFileAsync('python3', [LINUX_SCRIPT_PATH, ...argv], {
+      timeout: LINUX_TIMEOUT_MS,
+      maxBuffer: 8 * 1024 * 1024,
+      encoding: 'utf8',
+    })
+    stdout = result.stdout
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      throw new Error(`vp_a11y_tree: 未找到 python3；${LINUX_DEP_HINT}`)
+    }
+    const stderr = error?.stderr === undefined
+      ? ''
+      : (typeof error.stderr === 'string' ? error.stderr : error.stderr.toString('utf8')).trim()
+    if (/no-pyatspi/.test(stderr)) {
+      throw new Error(`vp_a11y_tree: 缺少 pyatspi 模块；${LINUX_DEP_HINT}`)
+    }
+    if (/no-bus-apps/.test(stderr)) {
+      throw new Error(
+        'vp_a11y_tree: AT-SPI 无障碍总线没有返回任何应用；请确认 at-spi2-core 正在运行且桌面已启用辅助功能' +
+        '（org.a11y.Status.IsEnabled=true，X11 会话）',
+      )
+    }
+    if (/no-window/.test(stderr)) {
+      throw new Error('vp_a11y_tree: 目标坐标下没有找到可见窗口（Linux AT-SPI 只读取屏幕上存在的窗口）')
+    }
+    if (error?.killed === true) {
+      throw new Error(`vp_a11y_tree: Linux 无障碍树读取超时（${LINUX_TIMEOUT_MS}ms）`)
+    }
+    throw new Error(
+      `vp_a11y_tree: Linux 无障碍树读取失败${stderr === '' ? `：${error?.message ?? String(error)}` : `：${stderr}`}`,
+    )
+  }
+  const parsed = parseLinuxA11yOutput(stdout)
+  return normalizeLinuxA11yResult(parsed, { options })
+}
+
 /**
- * 读取无障碍树。Windows 走 UI Automation，macOS 走 AXUIElement；
+ * 读取无障碍树。Windows 走 UI Automation，macOS 走 AXUIElement，Linux 走 AT-SPI；
  * 其他平台直接报错（不静默返回空树）。返回节点坐标全部是物理像素，与截图 / 虚拟鼠标同一坐标系。
  */
 export async function a11yTreeAction(args = {}) {
@@ -814,9 +1278,12 @@ export async function a11yTreeAction(args = {}) {
   if (process.platform === 'darwin') {
     return await macTreeAction(options)
   }
+  if (process.platform === 'linux') {
+    return await linuxTreeAction(options)
+  }
   if (process.platform !== 'win32') {
     throw new Error(
-      `vp_a11y_tree: 无障碍树目前仅支持 Windows 与 macOS（当前平台 ${process.platform}），` +
+      `vp_a11y_tree: 无障碍树目前仅支持 Windows、macOS 与 Linux（当前平台 ${process.platform}），` +
       '不会返回空树冒充成功',
     )
   }

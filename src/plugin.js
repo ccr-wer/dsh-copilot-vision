@@ -154,16 +154,17 @@ const WAIT_DESCRIPTION =
 
 const A11Y_TREE_DESCRIPTION =
   '读取窗口的无障碍树（语义快照）：Windows 走 UI Automation，macOS 走 AXUIElement（需辅助功能权限与 Xcode Command Line Tools），' +
+  'Linux 走 AT-SPI（需 python3-pyatspi 与 at-spi2-core，且桌面已启用辅助功能），' +
   '返回控件角色、名称、值、AutomationId、物理像素 bounds 与 center、启用/焦点状态。' +
   '默认读取前台窗口；传 x/y（物理像素）时读取该坐标下的窗口。' +
-  'macOS 上 window.hwnd 字段承载目标进程 pid，bounds/center 已从 AX 逻辑点按 scaleFactor 换算为物理像素。' +
+  'macOS/Linux 上 window.hwnd 字段承载目标进程 pid；macOS 的 bounds/center 已从 AX 逻辑点按 scaleFactor 换算为物理像素，Linux 直接用 AT-SPI 屏幕像素坐标。' +
   'maxDepth 默认 6（1~15），maxNodes 默认 200（1~1000）；超出限制会截断并置 truncated=true。' +
   '每个节点带 ref（本次快照内的 e1/e2…）、depth、role、name、bounds、center（宽高 > 0 时）等字段；' +
   '坐标与 vp_screenshot / vp_mouse_click 同一物理像素坐标系——找到目标控件后可直接把 center 交给 vp_mouse_move + vp_mouse_click。' +
   '只读操作：不移动真实鼠标、不产生系统输入、不需要授权。' +
   '视觉与语义互补：截图确认「长什么样」，无障碍树确认「是什么控件、叫什么、有没有值」；' +
   '自绘界面/游戏/部分画布应用可能暴露很少或没有节点，此时回退视觉工具。' +
-  '默认跳过 IsOffscreen 的节点（及其子树）；includeOffscreen=true 时保留。' +
+  '离屏过滤：Windows 默认跳过 IsOffscreen 节点（及其子树），macOS/Linux 默认跳过零面积节点（仍遍历其子节点）；includeOffscreen=true 时保留。' +
   AGENT_PROTOCOL
 
 const CLICK_DESCRIPTION =
@@ -239,7 +240,7 @@ const VIRTUAL_MOUSE_NOTE =
   '【虚拟鼠标】本工具只操作插件自己的虚拟光标，不会移动用户电脑上的真实鼠标指针：' +
   '虚拟光标的位置由 vp_mouse_move 维护，并会叠加到 vp_screenshot 返回的 cursorPath 视图里' +
   '（白底黑边箭头 + 红色尖端锚点，箭头尖端就是虚拟光标物理坐标）。' +
-  '事件只投递给目标坐标下的窗口/应用进程（Windows 经窗口消息，macOS 经 CGEventPostToPid），真实指针纹丝不动。'
+  '事件只投递给目标坐标下的窗口/应用进程（Windows 经窗口消息，macOS 经 CGEventPostToPid，Linux/X11 经 XSendEvent），真实指针纹丝不动。'
 
 const MOUSE_MOVE_DESCRIPTION =
   '移动虚拟光标到主屏物理像素坐标 (x, y)，原点为主屏左上角，与 vp_screenshot 图像坐标系一致。' +
@@ -291,7 +292,8 @@ const MOUSE_SCROLL_DESCRIPTION =
   '用虚拟鼠标滚动滚轮。deltaY 必填（正数向上滚、负数向下滚），deltaX 可选（正数向右、负数向左），' +
   '单位由 unit 决定：line（默认，每单位 120 WHEEL_DELTA）或 pixel（高分辨率滚动，直接投递像素增量）。' +
   'x/y 可省略：省略时作用在虚拟光标当前位置（需先 vp_mouse_move 定位）；传入时先定位到该坐标再滚动。' +
-  '滚轮消息按该坐标下的窗口投递，不移动真实光标。需要持续授权（persistent）。' +
+  '滚轮消息按该坐标下的窗口投递，不移动真实光标。Linux/X11 的滚轮是行粒度：unit="pixel" 会折算为约 120 像素一档的滚轮步数（最多 50 档）。' +
+  '需要持续授权（persistent）。' +
   VIRTUAL_MOUSE_NOTE +
   THOUGHT_REQUIRED +
   AGENT_PROTOCOL
@@ -300,7 +302,7 @@ const MOUSE_STATE_DESCRIPTION =
   '只读查询虚拟鼠标状态（不改变任何东西，不产生系统事件，不需要授权）。' +
   '返回 positioned（是否已定位）、physical（虚拟光标物理坐标，仅定位后存在）、' +
   'screen（最近确认的主屏几何，含 width/height/scaleFactor）、lastAction（最近一次操作虚拟鼠标的工具名）、' +
-  'platformSupported（当前平台是否支持虚拟事件投递，Windows 与 macOS 为 true）。' +
+  'platformSupported（当前平台是否支持虚拟事件投递：Windows、macOS 与 Linux/X11 为 true，Linux Wayland 为 false）。' +
   '它只看插件内部的虚拟光标，与用户真实鼠标指针的位置无关。' +
   AGENT_PROTOCOL
 
@@ -793,7 +795,7 @@ export function createPlugin(defineTool, ctx, hotkeyState = { available: false, 
       includeOffscreen: {
         type: 'boolean',
         default: false,
-        description: '是否包含 IsOffscreen 的节点及其子树，默认 false（跳过）',
+        description: '是否包含离屏节点（Windows: IsOffscreen 及其子树；macOS/Linux: 零面积节点），默认 false（跳过）',
       },
     },
     output: {

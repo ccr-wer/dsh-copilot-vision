@@ -47,7 +47,8 @@ function defaultVirtualInput() {
 function assertSupported(tool, input) {
   if (!input.supported) {
     throw new Error(
-      `${tool}: 虚拟鼠标的系统事件投递目前仅支持 Windows 与 macOS（当前平台 ${process.platform}）；不会退回移动真实鼠标`,
+      `${tool}: 虚拟鼠标的系统事件投递支持 Windows、macOS 与 Linux/X11；` +
+      `当前平台 ${process.platform} 或会话不支持（Linux Wayland 无定向投递），不会退回移动真实鼠标`,
     )
   }
 }
@@ -180,8 +181,9 @@ export async function clickMouseAction(args = {}, { load = loadRobotTs, input = 
 
   const screen = await readPrimaryScreen(load)
   assertInBounds(tool, target, screen, '目标')
-  setVirtualMousePosition({ x: target.x, y: target.y, screen, action: tool })
+  // 先复核授权再更新虚拟光标位置：撤销瞬间被拒绝的动作不应留下「光标已跳过去」的假象。
   await assertGrantStillValid(tool, grant)
+  setVirtualMousePosition({ x: target.x, y: target.y, screen, action: tool })
 
   let response
   try {
@@ -243,8 +245,8 @@ export async function dragMouseAction(args = {}, { load = loadRobotTs, input = d
   const screen = await readPrimaryScreen(load)
   assertInBounds(tool, from, screen, '起点')
   assertInBounds(tool, to, screen, '终点')
-  setVirtualMousePosition({ x: from.x, y: from.y, screen, action: tool })
   await assertGrantStillValid(tool, grant)
+  setVirtualMousePosition({ x: from.x, y: from.y, screen, action: tool })
 
   try {
     await input.drag({
@@ -296,8 +298,8 @@ export async function scrollMouseAction(args = {}, { load = loadRobotTs, input =
 
   const screen = await readPrimaryScreen(load)
   assertInBounds(tool, target, screen, '滚动点')
-  setVirtualMousePosition({ x: target.x, y: target.y, screen, action: tool })
   await assertGrantStillValid(tool, grant)
+  setVirtualMousePosition({ x: target.x, y: target.y, screen, action: tool })
 
   try {
     await input.scroll({
@@ -341,13 +343,13 @@ export async function clickRelativeMouseAction(args = {}, { load = loadRobotTs, 
   const landing = await verifyLanding({ where, bbox, localPath, grant, load, tool })
   assertInBounds(tool, target, landing.screen, '目标')
 
+  await assertGrantStillValid(tool, grant)
   setVirtualMousePosition({
     x: target.x,
     y: target.y,
     screen: { ...landing.screen, scaleFactor: landing.scaleFactor ?? 1 },
     action: tool,
   })
-  await assertGrantStillValid(tool, grant)
 
   let response
   try {

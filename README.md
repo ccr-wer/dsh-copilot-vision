@@ -18,22 +18,24 @@ V1.7 新增 `vp_mouse_*` 家族：模型操作的是插件自己的**虚拟光�
 
 - **Windows**：常驻 PowerShell 助手，`WindowFromPoint` → `ScreenToClient` → `PostMessage` 投递 `WM_MOUSEMOVE` / `WM_*BUTTONDOWN/UP` / `WM_*BUTTONDBLCLK` / `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL`。
 - **macOS**：按需用 `clang` 编译一个极小的 C 助手（缓存在 tmpdir，首次使用需 Xcode Command Line Tools，缺失时会报 `xcode-select --install` 指引）；`CGWindowListCopyWindowInfo` 找到坐标下的窗口属主 pid，再用 `CGEventCreateMouseEvent` + `CGEventPostToPid(pid, event)` 只发给目标进程。坐标从物理像素除以 `scaleFactor` 换算成逻辑点；需要宿主的**辅助功能**权限（未授权时报错并给出「系统设置 → 隐私与安全性 → 辅助功能」指引）。macOS 路径已通过坐标换算/参数构造等纯函数单元测试，但尚未在真机实测。
+- **Linux/X11**：按需用 `cc` / `gcc` / `clang` 编译一个 libX11 C 助手（缓存在 tmpdir，需 `build-essential` 与 `libx11-dev`）；`XTranslateCoordinates` 逐层找到坐标下最深的窗口，`XSendEvent`（NoEventMask，直接送给窗口属主客户端）投递 `MotionNotify` / `ButtonPress` / `ButtonRelease`，并尝试用 `XSetInputFocus` 把顶层窗口设为焦点。直接使用物理像素坐标（X11 root 坐标）；滚轮用 X11 按钮 4/5/6/7（`unit="pixel"` 折算为约 120 像素一档、最多 50 档）。**仅支持 X11 会话**：Wayland（`XDG_SESSION_TYPE=wayland` 或无 `DISPLAY`）会明确报错，不会退回移动真实鼠标。已通过参数构造/响应解析/会话判定等纯函数测试，尚未在 Linux 真机实测。
 
 - **可视化**：虚拟光标定位后，`vp_screenshot` 会额外返回 `cursorPath` 视图（白底黑边箭头 + 红色尖端锚点，尖端即虚拟光标物理坐标）。原始截图 `path` 逐字节不变，差分 / 落点校验 / 归档 / `localPath` 仍只用原始截图，不会被光标像素污染。
 - **工具集**：`vp_mouse_move`（定位）、`vp_mouse_click`（单击/双击/右键/中键，可省略坐标沿用当前位置）、`vp_mouse_click_relative`（复用 95% 落点校验，走虚拟投递）、`vp_mouse_drag`（按下→分步移动→抬起，异常也补发抬起）、`vp_mouse_scroll`（行/像素，`deltaY>0` 向上、`deltaX>0` 向右）、`vp_mouse_state`（只读查询位置/屏幕几何/平台支持）。
 - **授权与急停**：click / drag / scroll / click_relative 共享 V1.3 的 `persistent` 授权与 Shift+Space 急停；未授权直接拦截。拖拽由助手一次完成，急停后最多完成已经开始的这一次拖拽（与 `vp_type` 的分块语义一致）。
 - **真实鼠标工具保留**：原有 `vp_click` / `vp_click_relative` 仍走 robot-ts，会移动真实指针；它们已标注为 legacy 并只在用户明确要求真实鼠标时使用，模型默认走虚拟鼠标。
-- **边界**：虚拟事件投递支持 Windows 与 macOS（其他平台直接报错，不静默退回真实鼠标）；投递的是窗口消息 / 定向 CGEvent 而非系统硬件输入，部分依赖真实输入队列的程序（独占全屏游戏、管理员权限窗口、UWP/受保护进程等）可能不响应；需要真实键盘焦点时请配合 `vp_type` / `vp_key`，它们仍作用于当前焦点控件。
+- **边界**：虚拟事件投递支持 Windows、macOS 与 Linux/X11（其他平台或 Linux Wayland 直接报错，不静默退回真实鼠标）；投递的是窗口消息 / 定向 CGEvent / XSendEvent 合成事件而非系统硬件输入，部分依赖真实输入队列的程序（独占全屏游戏、管理员权限窗口、UWP/受保护进程、忽略合成事件的 X11 工具包等）可能不响应；需要真实键盘焦点时请配合 `vp_type` / `vp_key`，它们仍作用于当前焦点控件。
 
-### 无障碍树：视觉之外的语义快照（V1.8）
+### 无障碍树：视觉之外的语义快照（V1.8 起，V1.9 接入 Linux AT-SPI）
 
-`vp_a11y_tree` 读取窗口的控件树（Windows 走 UI Automation ControlViewWalker；macOS 走 AXUIElement）：每个节点返回 `ref`、`depth`、`role`（Button / Edit / CheckBox / Text / Window…）、`name`、`value`（可读时）、`automationId`、物理像素 `bounds`、`center`、`enabled` 与 `focused`。默认读前台窗口，也可传 `x/y` 定位该坐标下的窗口；`maxDepth`（默认 6，1~15）、`maxNodes`（默认 200，1~1000）防止树过大，超出时 `truncated=true`；Windows 默认跳过 `IsOffscreen` 节点，macOS 无此属性、默认跳过零面积节点（`includeOffscreen=true` 保留）。
+`vp_a11y_tree` 读取窗口的控件树（Windows 走 UI Automation ControlViewWalker；macOS 走 AXUIElement；Linux 走 AT-SPI）：每个节点返回 `ref`、`depth`、`role`（Button / Edit / CheckBox / Text / Window…）、`name`、`value`（可读时）、`automationId`、物理像素 `bounds`、`center`、`enabled` 与 `focused`。默认读前台窗口，也可传 `x/y` 定位该坐标下的窗口；`maxDepth`（默认 6，1~15）、`maxNodes`（默认 200，1~1000）防止树过大，超出时 `truncated=true`；Windows 默认跳过 `IsOffscreen` 节点，macOS 无此属性、默认跳过零面积节点（`includeOffscreen=true` 保留）。
 
 - **macOS**：按需用 `clang` 编译 AXUIElement C 助手（缓存在 tmpdir，需 Xcode Command Line Tools 与宿主的「辅助功能」权限）；AX 坐标是逻辑点，先除以 `scaleFactor` 换算成传给辅助功能的定位点，返回前再乘回 `scaleFactor` 统一成物理像素；`window.hwnd` 字段承载目标进程 `pid`。macOS 路径已通过坐标换算/参数构造/结果归一化纯函数测试，但尚未真机实测。
+- **Linux**：通过 `python3` + `python3-pyatspi` 读取 AT-SPI 无障碍总线（需要 `at-spi2-core` 且桌面已启用辅助功能）；前台窗口取 `STATE_ACTIVE` 的 window/frame，坐标模式用 `getAccessibleAtPoint` 并上溯到顶层窗口；AT-SPI 的 `getExtents(DESKTOP_COORDS)` 直接当作屏幕像素坐标输出（不乘 scaleFactor），`window.hwnd` 承载目标进程 `pid`。依赖缺失/总线无应用/坐标下无窗口时均会给出可操作的错误提示；已通过参数构造/结果归一化纯函数测试与嵌入 Python 脚本的语法校验，尚未在 Linux 真机实测。
 
 - **与视觉互补**：截图确认「长什么样」，无障碍树确认「是什么控件、叫什么、有没有值」；`center` 与 `vp_screenshot` / `vp_mouse_click` 同为物理像素坐标系，找到控件后可直接把 `center` 交给 `vp_mouse_move` + `vp_mouse_click`（或 `vp_mouse_click` 直接传 x/y）。
 - **只读**：不移动真实鼠标、不产生系统输入、不需要授权。
-- **平台与边界**：支持 Windows 与 macOS；Linux AT-SPI 尚未接入（会明确报错，不返回空树）。自绘界面、游戏、部分画布应用暴露的节点很少，此时回退视觉工具；传统 WinForms 控件经 MSAA 桥接常只报 `Pane`，已按窗口类名保守推断 Button / Edit / Text / ComboBox，值可能读不到。
+- **平台与边界**：支持 Windows、macOS 与 Linux（AT-SPI，需 `python3-pyatspi` 与 `at-spi2-core`）；其他平台会明确报错，不返回空树。自绘界面、游戏、部分画布应用暴露的节点很少，此时回退视觉工具；传统 WinForms 控件经 MSAA 桥接常只报 `Pane`，已按窗口类名保守推断 Button / Edit / Text / ComboBox，值可能读不到。
 
 ### 人机共驾安全：持续授权 + 物理热键急停
 
@@ -80,7 +82,7 @@ V1.3 起授权只有三态：`unauthorized` / `pending-persistent` / `persistent
 | `vp_screenshot` | 截主屏全屏，返回 `shotId`——后续一切操作的句柄。 |
 | `vp_screenshot_diff` | 与历史截图逐像素差分，输出差异区域 + 网格放大图；可选 `region` 只比对局部。 |
 | `vp_wait_change` | 轮询等待屏幕变化（呼吸阀动态降频 100→200→500ms），检出变化后过约 300ms 静默期（上限 2 秒）确认渲染稳定再返回；超时不消耗 shotId；可选 `region` 只盯局部。 |
-| `vp_a11y_tree` | 读取窗口无障碍树（Windows UI Automation / macOS AXUIElement）：角色/名称/值/AutomationId/物理像素 bounds 与 center；只读，不需授权。 |
+| `vp_a11y_tree` | 读取窗口无障碍树（Windows UI Automation / macOS AXUIElement / Linux AT-SPI）：角色/名称/值/AutomationId/物理像素 bounds 与 center；只读，不需授权。 |
 | `vp_mouse_move` | 移动虚拟光标到物理坐标（纯内部状态，不移动真实指针、不需要授权）。 |
 | `vp_mouse_click` | 用虚拟鼠标单击/双击（可省略坐标沿用当前位置；不移动真实指针；需持续授权）。 |
 | `vp_mouse_click_relative` | 在差分区域网格图内用虚拟鼠标按相对百分比点击/双击（复用 95% 落点校验；不移动真实指针；需持续授权）。 |
@@ -165,11 +167,11 @@ DSH_HOME=<DSH_HOME> dsh plugin --profile web add file:<绝对路径>/dsh-copilot
 ## 限制与边界
 
 - **输入能力边界**：键盘输入（`vp_type` 文本 / `vp_key` 按键与组合键）；鼠标侧虚拟鼠标支持移动、单击/双击、拖拽、滚轮（`vp_mouse_*`），真实鼠标工具 `vp_click` 仍只有单击。键盘只作用于**当前焦点控件**，模型无法自己「在地址栏输入」前必须先用鼠标点中输入框。
-- **无障碍树边界**：`vp_a11y_tree` 支持 Windows（UI Automation）与 macOS（AXUIElement，需辅助功能权限与 Xcode Command Line Tools）；只读快照，不直接执行控件动作（用节点 `center` 配合虚拟鼠标点击）；自绘界面/游戏节点少；WinForms 经 MSAA 桥接时 ControlType 多为 Pane，已按窗口类名保守推断；Linux AT-SPI 尚未接入。
+- **无障碍树边界**：`vp_a11y_tree` 支持 Windows（UI Automation）、macOS（AXUIElement，需辅助功能权限与 Xcode Command Line Tools）与 Linux（AT-SPI，需 `python3-pyatspi` + `at-spi2-core` 并启用辅助功能）；只读快照，不直接执行控件动作（用节点 `center` 配合虚拟鼠标点击）；自绘界面/游戏节点少；WinForms 经 MSAA 桥接时 ControlType 多为 Pane，已按窗口类名保守推断；Linux 上 AT-SPI 坐标为屏幕像素（HiDPI/Wayland 缩放环境下可能与物理像素不一致）。
 - **失败只降级、不外抛**：工具定义或注册阶段失败（dsh-tools 换了签名、工具重名、schema 被宿主驳回）只记录一行日志并跳过，其余工具照常注册；热键初始化全程 try/catch，失败时 `hotkeyAvailable:false` 并按 Fail-Closed 收回授权。插件不会把异常抛给宿主，也不会在宿主启动路径上加载原生模块。
 - **输入法干扰**：中文输入法会吞掉扫描码注入的字母键（按下不落字，要到下一次 Enter 才吐幽灵字符）。插件已对无修饰键的字符键改走 Unicode 直注绕开它，但用户在输入法里挂着的组合串仍会被 `vp_key enter` 一起提交。
 - **聊天窗口自干扰**：宿主聊天窗口的流式重绘会被当成屏幕变化（实测覆盖率约为变化门限的 14 倍）。等页面加载时，优先给 `vp_wait_change` / `vp_screenshot_diff` 传 `region` 只盯目标区域，或先把聊天窗口移出主屏、最小化。
-- **真实鼠标移动不可检测 / 虚拟光标可见**：Windows 屏幕捕获不含硬件光标，挪真实鼠标不产生任何像素变化；虚拟光标由 `vp_screenshot` 的 `cursorPath` 叠加视图显式画出，便于模型确认位置。虚拟输入投递支持 Windows（窗口消息）与 macOS（`CGEventPostToPid`，需辅助功能权限与 Xcode 命令行工具），不移动真实指针；部分依赖真实输入队列的程序可能不响应。
+- **真实鼠标移动不可检测 / 虚拟光标可见**：Windows 屏幕捕获不含硬件光标，挪真实鼠标不产生任何像素变化；虚拟光标由 `vp_screenshot` 的 `cursorPath` 叠加视图显式画出，便于模型确认位置。虚拟输入投递支持 Windows（窗口消息）、macOS（`CGEventPostToPid`，需辅助功能权限与 Xcode 命令行工具）与 Linux/X11（`XSendEvent`，需 C 编译器与 `libx11-dev`；Wayland 不可用），不移动真实指针；部分依赖真实输入队列的程序可能不响应。
 - **热键无法区分真人与合成按键**：按键事件流不携带注入标记，审计日志只作事后追溯、不作防伪。真正的护栏在插件之外——宿主安全分类器与操作纪律。
 - **静默摘钩不可观测**：心跳只能读到 robot-ts 暴露的「监听线程是否存活」。Windows 若在消息循环仍在跑的情况下静默卸掉低层钩子，绑定层看不到；此时心跳无法判定失效。插件启动失败与线程退出这两条路径已按 Fail-Closed 处理。
 - **无热键时的残余风险**：EventTap 启动即不可用时，插件不会自动收权（启动状态本就是 `unauthorized`），但人仍可通过 `vp_request_auth` 卡片确认进入 `persistent`——此时没有物理急停通道。是否放行由人在卡片上判断；本轮未禁止该路径。
