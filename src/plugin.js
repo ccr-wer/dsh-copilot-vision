@@ -14,6 +14,8 @@ import {
 } from './mouse-actions.js'
 import { diffAction } from './diff.js'
 import { a11yTreeAction } from './a11y.js'
+import { a11yActionAction } from './a11y-actions.js'
+import { a11yDiffAction, waitA11yChangeAction } from './a11y-wait.js'
 import { waitChangeAction } from './wait.js'
 import { summarizeAction } from './summarize.js'
 import { getStatus, requestAuth, confirmPending, cancelPending } from './auth.js'
@@ -28,13 +30,16 @@ export const inject = ['tools', 'userQuestions']
 const AGENT_PROTOCOL =
   '长程任务工作流建议（必须遵守）：' +
   '1. 观察（Observe）：每步开始前，用截图或差分确认当前屏幕状态；需要精确识别控件时先用 vp_a11y_tree ' +
-  '读无障碍树（角色/名称/值/物理像素 center 坐标），再配合视觉确认。' +
-  '2. 行动（Act）：默认使用虚拟鼠标工具（vp_mouse_move / vp_mouse_click / vp_mouse_click_relative / ' +
+  '读无障碍树（角色/名称/值/物理像素 center 坐标 + snapshotId），再配合视觉确认。' +
+  '2. 行动（Act）：若无障碍树给出了 ref，优先用 vp_a11y_action(snapshotId, ref, action) 执行原生语义动作' +
+  '（invoke/set_value/toggle/expand/collapse/select/focus/scroll_into_view，失败会自动回退虚拟鼠标点 center）；' +
+  '否则默认使用虚拟鼠标工具（vp_mouse_move / vp_mouse_click / vp_mouse_click_relative / ' +
   'vp_mouse_drag / vp_mouse_scroll）操作目标——虚拟光标独立存在于插件内，不会移动用户电脑上的真实鼠标指针。' +
   'vp_click / vp_click_relative 是真实鼠标降级方案：会驱动真实系统鼠标；仅当用户明确要求，' +
   '或虚拟鼠标投递失败/目标界面明显不响应（如点击后无变化、合成事件被忽略）且已向用户说明时，才改用它们，并在 thought 里标明是降级到真实鼠标。' +
   '3. 等待（Wait）：点击后必须立刻调用 vp_wait_change，确认界面给出了反馈。' +
   '4. 验证（Verify）：结合 wait_change 的返回结果（变化区域、超时），判断是否达到了本步目标；' +
+  '涉及无障碍控件时，可用 vp_a11y_diff / vp_wait_a11y_change 做语义验证（控件出现/消失、名称或值变化、焦点移动）；' +
   '注意 coverage 低不代表界面没变——相同底色的元素位移或扩展可能覆盖率极低但布局已巨变，' +
   '判断要以 regions 与 gridPath 的实际内容为准；' +
   '若超时未变，重新截图全局（Observe）再规划。' +
@@ -166,6 +171,38 @@ const A11Y_TREE_DESCRIPTION =
   '视觉与语义互补：截图确认「长什么样」，无障碍树确认「是什么控件、叫什么、有没有值」；' +
   '自绘界面/游戏/部分画布应用可能暴露很少或没有节点，此时回退视觉工具。' +
   '离屏过滤：Windows 默认跳过 IsOffscreen 节点（及其子树），macOS/Linux 默认跳过零面积节点（仍遍历其子节点）；includeOffscreen=true 时保留。' +
+  AGENT_PROTOCOL
+
+const A11Y_ACTION_DESCRIPTION =
+  '按快照 + ref 对无障碍节点执行原生语义动作。snapshotId 来自 vp_a11y_tree；ref 如 e3。' +
+  'action 可选：invoke（按钮/链接触发）、set_value（设置输入框的值，需传 value 字符串）、toggle（勾选/取消）、' +
+  'expand / collapse（展开/折叠）、select（列表/标签项选中）、focus（聚焦）、scroll_into_view（滚动到可见）。' +
+  '平台映射：Windows 走 UI Automation Pattern（Invoke/Value/Toggle/ExpandCollapse/SelectionItem/ScrollItem/SetFocus），' +
+  'macOS 走 AXUIElementPerformAction/AXValue，Linux 走 AT-SPI Action/Value/EditableText/Component。' +
+  '【原生失败兜底】invoke/toggle/select/expand/collapse/focus 原生不可用时会自动回退到虚拟鼠标点击该节点的 center' +
+  '（返回 method="virtual_mouse" 与 fallbackReason）；set_value / scroll_into_view 不做点击兜底。' +
+  '需要持续授权（persistent）；快照只在当前宿主进程内有效（只保留最近 30 份），元素路径失效时会报错并提示重新读取 vp_a11y_tree。' +
+  '改值/点击后建议用 vp_a11y_diff 或 vp_wait_a11y_change 验证结果。' +
+  THOUGHT_REQUIRED +
+  AGENT_PROTOCOL
+
+const A11Y_DIFF_DESCRIPTION =
+  '立即重读无障碍树并与 baseline（vp_a11y_tree 的 snapshotId）做语义差分，返回：' +
+  'added（新增节点）、removed（消失节点）、changedNodes（变化节点及逐字段 from/to：role/name/value/automationId/enabled/focused/bounds）、' +
+  'windowChanges（标题/类名/窗口边界变化）与 summary 计数。' +
+  '只依赖语义树，不依赖像素，能识别「控件出现/消失、文本变了、值变了、焦点移动」；' +
+  '每次调用会保存当前快照并返回 currentSnapshotId，可继续作为后续 baseline 链式使用。' +
+  '沿用 baseline 原快照的窗口定位与 maxDepth/maxNodes/includeOffscreen 配置。只读、不需要授权。' +
+  AGENT_PROTOCOL
+
+const WAIT_A11Y_CHANGE_DESCRIPTION =
+  '等待无障碍树相对 baseline 出现语义变化：内部轮询重读无障碍树并做语义差分，' +
+  '一旦出现 added/removed/changedNodes/windowChanges 任意变化就立即返回 changed:true、currentSnapshotId 与差异明细。' +
+  'timeoutMs 默认 3000（上限 30000）；pollIntervalMs 默认 250（最小 50）。' +
+  '超时返回 {changed:false, timeout:true}，不保存快照、不消耗 snapshotId。' +
+  '适合验证点击/输入/快捷键/无障碍动作后的界面反应（控件出现、值变化、焦点移动），比像素 wait_change 更语义化；' +
+  '若目标应用不暴露无障碍变化（自绘界面/游戏），改用 vp_wait_change。' +
+  '沿用 baseline 原快照的窗口定位与 maxDepth/maxNodes/includeOffscreen 配置。只读、不需要授权。' +
   AGENT_PROTOCOL
 
 const CLICK_DESCRIPTION =
@@ -442,6 +479,72 @@ const OFFSET_SCHEMA = {
   properties: {
     x: { type: 'number', required: true },
     y: { type: 'number', required: true },
+  },
+}
+
+const A11Y_WINDOW_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: true,
+  properties: {
+    title: { type: 'string', required: true },
+    className: { type: 'string', required: true },
+    hwnd: { type: 'number', required: true },
+    bounds: BBOX_SCHEMA,
+  },
+}
+
+const A11Y_NODE_SUMMARY_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ref: { type: 'string', required: true },
+    depth: { type: 'number', required: true },
+    role: { type: 'string', required: true },
+    name: { type: 'string', required: true },
+    value: { type: 'string' },
+    bounds: BBOX_SCHEMA,
+    center: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        x: { type: 'number', required: true },
+        y: { type: 'number', required: true },
+      },
+    },
+  },
+}
+
+const A11Y_FIELD_CHANGE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    field: { type: 'string', required: true },
+    from: { type: 'string', required: true },
+    to: { type: 'string', required: true },
+  },
+}
+
+const A11Y_CHANGED_NODE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ref: { type: 'string', required: true },
+    oldRef: { type: 'string', required: true },
+    depth: { type: 'number', required: true },
+    role: { type: 'string', required: true },
+    name: { type: 'string', required: true },
+    changes: { type: 'array', required: true, items: A11Y_FIELD_CHANGE_SCHEMA },
+  },
+}
+
+const A11Y_SUMMARY_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    added: { type: 'number', required: true },
+    removed: { type: 'number', required: true },
+    changed: { type: 'number', required: true },
   },
 }
 
@@ -808,17 +911,8 @@ export function createPlugin(defineTool, ctx, hotkeyState = { available: false, 
         properties: {
           platform: { type: 'string', required: true },
           source: { type: 'string', enum: ['foreground', 'point'], required: true },
-          window: {
-            type: 'object',
-            additionalProperties: false,
-            required: true,
-            properties: {
-              title: { type: 'string', required: true },
-              className: { type: 'string', required: true },
-              hwnd: { type: 'number', required: true },
-              bounds: BBOX_SCHEMA,
-            },
-          },
+          snapshotId: { type: 'number', required: true },
+          window: A11Y_WINDOW_SCHEMA,
           nodeCount: { type: 'number', required: true },
           truncated: { type: 'boolean', required: true },
           nodes: {
@@ -865,7 +959,7 @@ export function createPlugin(defineTool, ctx, hotkeyState = { available: false, 
         }
         const w = value.window
         const header =
-          `无障碍树（${value.source === 'point' ? '坐标定位窗口' : '前台窗口'}：` +
+          `无障碍树（snapshotId=${value.snapshotId}，${value.source === 'point' ? '坐标定位窗口' : '前台窗口'}：` +
           `${w.title === '' ? '(无标题)' : JSON.stringify(w.title)} [${w.className}]，` +
           `窗口 (${w.bounds.x}, ${w.bounds.y}) ${w.bounds.width}x${w.bounds.height}，` +
           `节点 ${value.nodeCount} 个${value.truncated ? '，已截断' : ''}）`
@@ -877,6 +971,190 @@ export function createPlugin(defineTool, ctx, hotkeyState = { available: false, 
     },
     async execute(args) {
       return await a11yTreeAction(args)
+    },
+  })
+
+  const a11yActionTool = defineTool({
+    name: 'vp_a11y_action',
+    description: A11Y_ACTION_DESCRIPTION,
+    parameters: {
+      snapshotId: {
+        type: 'number',
+        required: true,
+        description: 'vp_a11y_tree 返回的 snapshotId（整数）',
+      },
+      ref: {
+        type: 'string',
+        required: true,
+        description: '快照内的节点引用，例如 e3',
+      },
+      action: {
+        type: 'string',
+        enum: ['invoke', 'set_value', 'toggle', 'expand', 'collapse', 'select', 'focus', 'scroll_into_view'],
+        required: true,
+        description: '要执行的原生无障碍动作',
+      },
+      value: {
+        type: 'string',
+        description: 'action=set_value 时必填：要写入的字符串值',
+      },
+      thought: {
+        type: 'string',
+        required: true,
+        description: '一句话说明你现在要做什么（例如「我在搜索框里填入关键词」），会作为进度旁白展示给用户',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          thought: { type: 'string', required: true },
+          performed: { type: 'boolean', required: true },
+          snapshotId: { type: 'number', required: true },
+          ref: { type: 'string', required: true },
+          action: { type: 'string', enum: ['invoke', 'set_value', 'toggle', 'expand', 'collapse', 'select', 'focus', 'scroll_into_view'], required: true },
+          method: { type: 'string', enum: ['a11y', 'virtual_mouse'], required: true },
+          role: { type: 'string' },
+          name: { type: 'string' },
+          value: { type: 'string' },
+          fallbackReason: { type: 'string' },
+          physical: OFFSET_SCHEMA,
+          button: { type: 'string', enum: ['left', 'right', 'middle'] },
+        },
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text:
+          `旁白：${value.thought}\n` +
+          `无障碍动作完成：snapshot #${value.snapshotId} ${value.ref}` +
+          (value.role !== undefined ? `（${value.role}${value.name !== undefined && value.name !== '' ? `「${value.name}」` : ''}）` : '') +
+          ` → ${value.action}` +
+          (value.method === 'a11y'
+            ? '（原生无障碍接口）'
+            : `（原生失败：${value.fallbackReason ?? '未知原因'} → 已回退虚拟鼠标点击 (${value.physical?.x}, ${value.physical?.y})）`) +
+          (value.value !== undefined ? `，值=${JSON.stringify(value.value)}` : '') +
+          `\n` + JSON.stringify(value),
+      }],
+    },
+    async execute(args) {
+      return await a11yActionAction(args)
+    },
+  })
+
+  const a11yDiffTool = defineTool({
+    name: 'vp_a11y_diff',
+    description: A11Y_DIFF_DESCRIPTION,
+    parameters: {
+      baseline: {
+        type: 'number',
+        required: true,
+        description: 'vp_a11y_tree 返回的 snapshotId（整数），作为对比基线',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          baseline: { type: 'number', required: true },
+          currentSnapshotId: { type: 'number', required: true },
+          platform: { type: 'string', required: true },
+          source: { type: 'string', enum: ['foreground', 'point'], required: true },
+          window: A11Y_WINDOW_SCHEMA,
+          changed: { type: 'boolean', required: true },
+          summary: A11Y_SUMMARY_SCHEMA,
+          added: { type: 'array', required: true, items: A11Y_NODE_SUMMARY_SCHEMA },
+          removed: { type: 'array', required: true, items: A11Y_NODE_SUMMARY_SCHEMA },
+          changedNodes: { type: 'array', required: true, items: A11Y_CHANGED_NODE_SCHEMA },
+          windowChanges: { type: 'array', required: true, items: A11Y_FIELD_CHANGE_SCHEMA },
+        },
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text:
+          `无障碍差分：baseline #${value.baseline} → current #${value.currentSnapshotId}（${value.platform}），` +
+          `窗口 ${JSON.stringify(value.window.title)}；` +
+          (value.changed
+            ? `新增 ${value.summary.added}、消失 ${value.summary.removed}、变化 ${value.summary.changed}` +
+              (value.windowChanges.length > 0 ? `、窗口属性变化 ${value.windowChanges.length}` : '') + '\n' +
+              value.added.map((n) => `  + ${n.ref} ${n.role} ${JSON.stringify(n.name)}`).join('\n') +
+              (value.added.length > 0 ? '\n' : '') +
+              value.removed.map((n) => `  - ${n.ref} ${n.role} ${JSON.stringify(n.name)}`).join('\n') +
+              (value.removed.length > 0 ? '\n' : '') +
+              value.changedNodes.map((n) => `  ~ ${n.ref} ${n.role} ${JSON.stringify(n.name)}：` +
+                n.changes.map((c) => `${c.field} ${JSON.stringify(c.from)}→${JSON.stringify(c.to)}`).join('；')).join('\n') +
+              (value.changedNodes.length > 0 ? '\n' : '') +
+              value.windowChanges.map((c) => `  ~ window.${c.field} ${JSON.stringify(c.from)}→${JSON.stringify(c.to)}`).join('\n')
+            : '无障碍树没有语义变化') +
+          `\n` + JSON.stringify(value),
+      }],
+    },
+    async execute(args) {
+      return await a11yDiffAction(args)
+    },
+  })
+
+  const a11yWaitTool = defineTool({
+    name: 'vp_wait_a11y_change',
+    description: WAIT_A11Y_CHANGE_DESCRIPTION,
+    parameters: {
+      baseline: {
+        type: 'number',
+        required: true,
+        description: 'vp_a11y_tree 返回的 snapshotId（整数），等待无障碍树相对它发生变化',
+      },
+      timeoutMs: {
+        type: 'number',
+        default: 3000,
+        description: '最长等待毫秒，默认 3000，上限 30000；超时返回 changed=false 且 timeout=true',
+      },
+      pollIntervalMs: {
+        type: 'number',
+        default: 250,
+        description: '轮询间隔毫秒，默认 250，最小 50',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          changed: { type: 'boolean', required: true },
+          waitedMs: { type: 'number', required: true },
+          timeout: { type: 'boolean', required: true },
+          baseline: { type: 'number', required: true },
+          currentSnapshotId: { type: 'number' },
+          platform: { type: 'string' },
+          source: { type: 'string', enum: ['foreground', 'point'] },
+          window: A11Y_WINDOW_SCHEMA,
+          summary: A11Y_SUMMARY_SCHEMA,
+          added: { type: 'array', required: true, items: A11Y_NODE_SUMMARY_SCHEMA },
+          removed: { type: 'array', required: true, items: A11Y_NODE_SUMMARY_SCHEMA },
+          changedNodes: { type: 'array', required: true, items: A11Y_CHANGED_NODE_SCHEMA },
+          windowChanges: { type: 'array', required: true, items: A11Y_FIELD_CHANGE_SCHEMA },
+        },
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: value.changed
+          ? `等到无障碍变化：baseline #${value.baseline} 在 ${value.waitedMs}ms 后变化，已保存为 current #${value.currentSnapshotId}\n` +
+            `新增 ${value.summary.added}、消失 ${value.summary.removed}、变化 ${value.summary.changed}` +
+            (value.windowChanges.length > 0 ? `、窗口属性变化 ${value.windowChanges.length}` : '') + '\n' +
+            value.added.map((n) => `  + ${n.ref} ${n.role} ${JSON.stringify(n.name)}`).join('\n') +
+            (value.added.length > 0 ? '\n' : '') +
+            value.removed.map((n) => `  - ${n.ref} ${n.role} ${JSON.stringify(n.name)}`).join('\n') +
+            (value.removed.length > 0 ? '\n' : '') +
+            value.changedNodes.map((n) => `  ~ ${n.ref} ${n.role} ${JSON.stringify(n.name)}：` +
+              n.changes.map((c) => `${c.field} ${JSON.stringify(c.from)}→${JSON.stringify(c.to)}`).join('；')).join('\n') +
+            `\n` + JSON.stringify(value)
+          : `等待 ${value.waitedMs}ms 超时：无障碍树相对 baseline #${value.baseline} 没有语义变化，` +
+            `本次未保存快照。若目标界面不暴露无障碍变化（自绘/游戏），改用 vp_wait_change。\n` +
+            JSON.stringify(value),
+      }],
+    },
+    async execute(args) {
+      return await waitA11yChangeAction(args)
     },
   })
 
@@ -1625,6 +1903,9 @@ export function createPlugin(defineTool, ctx, hotkeyState = { available: false, 
     diffTool,
     waitTool,
     a11yTreeTool,
+    a11yActionTool,
+    a11yDiffTool,
+    a11yWaitTool,
     mouseMoveTool,
     mouseClickTool,
     mouseClickRelativeTool,

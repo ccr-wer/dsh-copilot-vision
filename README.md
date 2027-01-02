@@ -34,8 +34,20 @@ V1.7 新增 `vp_mouse_*` 家族：模型操作的是插件自己的**虚拟光�
 - **Linux**：通过 `python3` + `python3-pyatspi` 读取 AT-SPI 无障碍总线（需要 `at-spi2-core` 且桌面已启用辅助功能）；前台窗口取 `STATE_ACTIVE` 的 window/frame，坐标模式用 `getAccessibleAtPoint` 并上溯到顶层窗口；AT-SPI 的 `getExtents(DESKTOP_COORDS)` 直接当作屏幕像素坐标输出（不乘 scaleFactor），`window.hwnd` 承载目标进程 `pid`。依赖缺失/总线无应用/坐标下无窗口时均会给出可操作的错误提示；已通过参数构造/结果归一化纯函数测试与嵌入 Python 脚本的语法校验，尚未在 Linux 真机实测。
 
 - **与视觉互补**：截图确认「长什么样」，无障碍树确认「是什么控件、叫什么、有没有值」；`center` 与 `vp_screenshot` / `vp_mouse_click` 同为物理像素坐标系，找到控件后可直接把 `center` 交给 `vp_mouse_move` + `vp_mouse_click`（或 `vp_mouse_click` 直接传 x/y）。
-- **只读**：不移动真实鼠标、不产生系统输入、不需要授权。
+- **只读**：`vp_a11y_tree` / `vp_a11y_diff` / `vp_wait_a11y_change` 不移动真实鼠标、不产生系统输入、不需要授权。
 - **平台与边界**：支持 Windows、macOS 与 Linux（AT-SPI，需 `python3-pyatspi` 与 `at-spi2-core`）；其他平台会明确报错，不返回空树。自绘界面、游戏、部分画布应用暴露的节点很少，此时回退视觉工具；传统 WinForms 控件经 MSAA 桥接常只报 `Pane`，已按窗口类名保守推断 Button / Edit / Text / ComboBox，值可能读不到。
+
+#### V1.10 元素级操作与语义验证
+
+`vp_a11y_tree` 额外返回 `snapshotId`（进程内快照，保留最近 30 份，重启后失效），后续工具可基于它按 `ref` 操作与验证：
+
+- **`vp_a11y_action`**：按 `snapshotId + ref` 执行原生语义动作——`invoke`（按钮/链接触发）、`set_value`（写入输入框值，需 `value`）、`toggle`（勾选/取消）、`expand` / `collapse`、`select`、`focus`、`scroll_into_view`。
+  - Windows 走 UIA Pattern（Invoke/Value/Toggle/ExpandCollapse/SelectionItem/ScrollItem/SetFocus），macOS 走 `AXUIElementPerformAction` / `AXSetAttributeValue`，Linux 走 AT-SPI Action / Value / EditableText / Component。
+  - **原生失败兜底**：`invoke` / `toggle` / `select` / `expand` / `collapse` / `focus` 原生不可用（如不支持 Pattern、元素无 Pattern）时，自动回退到虚拟鼠标点击该节点的 `center`，返回 `method:"virtual_mouse"` 与 `fallbackReason`；`set_value` / `scroll_into_view` 不做点击兜底。
+  - 需要持续授权（persistent）与 `thought` 旁白；动作前用快照定位符（Windows RuntimeId + 路径、macOS pid + 窗口索引 + 路径、Linux AT-SPI 路径）重新定位并校验，界面变化导致路径失效时报错并提示重新读取 `vp_a11y_tree`。
+- **`vp_a11y_diff`**：立即重读无障碍树与 `baseline` 快照做语义差分，返回 `added` / `removed` / `changedNodes`（逐字段 from/to：role/name/value/automationId/enabled/focused/bounds）/ `windowChanges` 与 `summary`；每次调用保存当前快照并返回 `currentSnapshotId`，可链式作新 baseline。
+- **`vp_wait_a11y_change`**：轮询无障碍树直到出现语义变化或超时（`timeoutMs` 默认 3000、上限 30000；`pollIntervalMs` 默认 250、最小 50）；超时不保存快照、不消耗 snapshotId。与 `vp_wait_change`（像素）互补，适合验证点击/输入/无障碍动作后「控件出现、值变了、焦点移动」；自绘界面无无障碍变化时改用像素等待。
+- 平台边界：Windows 真机 live 已验证（WPF 靶窗口 invoke/set_value/toggle + diff/wait）；macOS/Linux 的动作与 diff/wait 仅经过纯函数与逻辑层验证，尚未真机实测。
 
 ### 人机共驾安全：持续授权 + 物理热键急停
 
@@ -82,7 +94,10 @@ V1.3 起授权只有三态：`unauthorized` / `pending-persistent` / `persistent
 | `vp_screenshot` | 截主屏全屏，返回 `shotId`——后续一切操作的句柄。 |
 | `vp_screenshot_diff` | 与历史截图逐像素差分，输出差异区域 + 网格放大图；可选 `region` 只比对局部。 |
 | `vp_wait_change` | 轮询等待屏幕变化（呼吸阀动态降频 100→200→500ms），检出变化后过约 300ms 静默期（上限 2 秒）确认渲染稳定再返回；超时不消耗 shotId；可选 `region` 只盯局部。 |
-| `vp_a11y_tree` | 读取窗口无障碍树（Windows UI Automation / macOS AXUIElement / Linux AT-SPI）：角色/名称/值/AutomationId/物理像素 bounds 与 center；只读，不需授权。 |
+| `vp_a11y_tree` | 读取窗口无障碍树（Windows UI Automation / macOS AXUIElement / Linux AT-SPI）：角色/名称/值/AutomationId/物理像素 bounds 与 center，返回 `snapshotId`；只读，不需授权。 |
+| `vp_a11y_action` | 按 `snapshotId + ref` 执行原生无障碍动作（invoke/set_value/toggle/expand/collapse/select/focus/scroll_into_view）；原生失败时可自动回退虚拟鼠标点击 center；需持续授权。 |
+| `vp_a11y_diff` | 重读无障碍树并与 baseline 快照做语义差分（added/removed/changedNodes/windowChanges），返回 `currentSnapshotId`；只读。 |
+| `vp_wait_a11y_change` | 轮询等待无障碍树出现语义变化，超时不消耗快照；只读。 |
 | `vp_mouse_move` | 移动虚拟光标到物理坐标（纯内部状态，不移动真实指针、不需要授权）。 |
 | `vp_mouse_click` | 用虚拟鼠标单击/双击（可省略坐标沿用当前位置；不移动真实指针；需持续授权）。 |
 | `vp_mouse_click_relative` | 在差分区域网格图内用虚拟鼠标按相对百分比点击/双击（复用 95% 落点校验；不移动真实指针；需持续授权）。 |
@@ -167,7 +182,7 @@ DSH_HOME=<DSH_HOME> dsh plugin --profile web add file:<绝对路径>/dsh-copilot
 ## 限制与边界
 
 - **输入能力边界**：键盘输入（`vp_type` 文本 / `vp_key` 按键与组合键）；鼠标侧虚拟鼠标支持移动、单击/双击、拖拽、滚轮（`vp_mouse_*`），真实鼠标降级工具 `vp_click` / `vp_click_relative` 仍只有单击。键盘只作用于**当前焦点控件**，模型无法自己「在地址栏输入」前必须先用鼠标点中输入框。
-- **无障碍树边界**：`vp_a11y_tree` 支持 Windows（UI Automation）、macOS（AXUIElement，需辅助功能权限与 Xcode Command Line Tools）与 Linux（AT-SPI，需 `python3-pyatspi` + `at-spi2-core` 并启用辅助功能）；只读快照，不直接执行控件动作（用节点 `center` 配合虚拟鼠标点击）；自绘界面/游戏节点少；WinForms 经 MSAA 桥接时 ControlType 多为 Pane，已按窗口类名保守推断；Linux 上 AT-SPI 坐标为屏幕像素（HiDPI/Wayland 缩放环境下可能与物理像素不一致）。
+- **无障碍树边界**：`vp_a11y_tree` / `vp_a11y_action` / `vp_a11y_diff` / `vp_wait_a11y_change` 支持 Windows（UI Automation）、macOS（AXUIElement，需辅助功能权限与 Xcode Command Line Tools）与 Linux（AT-SPI，需 `python3-pyatspi` + `at-spi2-core` 并启用辅助功能）；快照只在当前宿主进程内有效（保留 30 份），界面变化导致原生路径失效时需重新读取；自绘界面/游戏节点少且可能无无障碍变化，需回退视觉工具；WinForms 经 MSAA 桥接时 ControlType 多为 Pane，已按窗口类名保守推断，Pattern 缺失时 `vp_a11y_action` 会回退虚拟鼠标点击；Linux 上 AT-SPI 坐标为屏幕像素（HiDPI/Wayland 缩放环境下可能与物理像素不一致）。
 - **失败只降级、不外抛**：工具定义或注册阶段失败（dsh-tools 换了签名、工具重名、schema 被宿主驳回）只记录一行日志并跳过，其余工具照常注册；热键初始化全程 try/catch，失败时 `hotkeyAvailable:false` 并按 Fail-Closed 收回授权。插件不会把异常抛给宿主，也不会在宿主启动路径上加载原生模块。
 - **输入法干扰**：中文输入法会吞掉扫描码注入的字母键（按下不落字，要到下一次 Enter 才吐幽灵字符）。插件已对无修饰键的字符键改走 Unicode 直注绕开它，但用户在输入法里挂着的组合串仍会被 `vp_key enter` 一起提交。
 - **聊天窗口自干扰**：宿主聊天窗口的流式重绘会被当成屏幕变化（实测覆盖率约为变化门限的 14 倍）。等页面加载时，优先给 `vp_wait_change` / `vp_screenshot_diff` 传 `region` 只盯目标区域，或先把聊天窗口移出主屏、最小化。
@@ -196,8 +211,8 @@ node test-summarize.mjs  # 记忆压缩：5 张截图保留 2 张，校验清理
 node test-platform.mjs   # 平台提示与能力位分流（可注入 platform，不碰屏幕、不 import native）
 node test-virtual-mouse.mjs          # 虚拟鼠标单元层：渲染/状态/授权闸门/假输入派发/落点校验/工具注册（不碰屏幕）
 node test-virtual-mouse.mjs --live   # 额外启动 WinForms 靶窗口，验证真实光标不动、窗口收到点击/双击/拖拽/滚轮
-node test-a11y.mjs                   # 无障碍树单元层：参数校验 + 工具注册（不弹窗口）
-node test-a11y.mjs --live            # 额外启动 WPF 靶窗口，验证真实 UI Automation 快照字段与物理坐标
+node test-a11y.mjs                   # 无障碍树单元层：参数校验 + 注册 + 差分/等待/动作兜底纯函数（不弹窗口）
+node test-a11y.mjs --live            # 额外启动 WPF 靶窗口，验证真实 UI Automation 快照、invoke/set_value/toggle、Diff 与 Wait
 ```
 
 ---

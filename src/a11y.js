@@ -16,6 +16,7 @@ import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { promisify } from 'node:util'
+import { saveA11ySnapshot } from './a11y-store.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -91,9 +92,10 @@ if ($null -eq $root) { throw '无法获取无障碍树根元素' }
 
 $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
 $nodes = New-Object System.Collections.ArrayList
+$locators = @{}
 $state = @{ count = 0; truncated = $false }
 
-function Add-A11yNode($el, $depth) {
+function Add-A11yNode($el, $depth, $path) {
   if ($null -eq $el) { return }
   if ($state.count -ge $MaxNodes) { $state.truncated = $true; return }
   $c = $null
@@ -143,8 +145,17 @@ function Add-A11yNode($el, $depth) {
   $focused = $false
   try { $focused = [bool]$c.HasKeyboardFocus } catch { }
   $state.count++
+  $ref = ('e' + $state.count)
+  $rid = @()
+  try { $rid = @($el.GetRuntimeId()) } catch { $rid = @() }
+  $locators[$ref] = @{
+    path = @($path)
+    runtimeId = @($rid)
+    role = $role
+    name = $name
+  }
   $node = [ordered]@{
-    ref = ('e' + $state.count)
+    ref = $ref
     depth = $depth
     role = $role
     name = $name
@@ -161,14 +172,16 @@ function Add-A11yNode($el, $depth) {
   if ($depth -ge $MaxDepth) { return }
   $child = $null
   try { $child = $walker.GetFirstChild($el) } catch { $child = $null }
+  $childIndex = 0
   while ($null -ne $child) {
     if ($state.count -ge $MaxNodes) { $state.truncated = $true; return }
-    Add-A11yNode $child ($depth + 1)
+    Add-A11yNode $child ($depth + 1) @($path + $childIndex)
+    $childIndex += 1
     try { $child = $walker.GetNextSibling($child) } catch { $child = $null }
   }
 }
 
-Add-A11yNode $root 0
+Add-A11yNode $root 0 @()
 
 $wTitle = ''
 $wClass = ''
@@ -199,6 +212,7 @@ $result = [ordered]@{
   nodeCount = $nodes.Count
   truncated = [bool]$state.truncated
   nodes = @($nodes)
+  locators = $locators
 }
 [Console]::Out.WriteLine(($result | ConvertTo-Json -Compress -Depth 8))
 `
@@ -381,7 +395,7 @@ typedef struct {
   bool first;
 } WalkState;
 
-static void emit_node(WalkState *st, AXUIElementRef el, int depth, Rect r) {
+static void emit_node(WalkState *st, AXUIElementRef el, int depth, Rect r, const int *path, int path_len) {
   char role[64] = "";
   char title[300] = "";
   char desc[300] = "";
@@ -401,7 +415,12 @@ static void emit_node(WalkState *st, AXUIElementRef el, int depth, Rect r) {
   if (name[0] == '\0' && strcmp(role, "Text") == 0) name = value;
   if (!st->first) fputc(',', st->out);
   st->first = false;
-  fprintf(st->out, "{\"depth\":%d,\"role\":", depth);
+  fprintf(st->out, "{\"depth\":%d,\"path\":[", depth);
+  for (int pi = 0; pi < path_len; pi++) {
+    if (pi > 0) fputc(',', st->out);
+    fprintf(st->out, "%d", path[pi]);
+  }
+  fputs("],\"role\":", st->out);
   json_string(st->out, role);
   fputs(",\"name\":", st->out);
   json_string(st->out, name);
@@ -421,13 +440,13 @@ static void emit_node(WalkState *st, AXUIElementRef el, int depth, Rect r) {
   fputc('}', st->out);
 }
 
-static void walk(WalkState *st, AXUIElementRef el, int depth) {
+static void walk(WalkState *st, AXUIElementRef el, int depth, int *path, int path_len) {
   if (el == NULL) return;
   if (st->count >= st->max_nodes) { st->truncated = true; return; }
   Rect r = copy_rect(el);
   bool visible = r.valid && r.w > 0 && r.h > 0;
   if (st->include_offscreen || visible) {
-    emit_node(st, el, depth, r);
+    emit_node(st, el, depth, r, path, path_len);
     st->count++;
   }
   if (depth >= st->max_depth) return;
@@ -437,7 +456,10 @@ static void walk(WalkState *st, AXUIElementRef el, int depth) {
     for (CFIndex i = 0; i < n; i++) {
       if (st->count >= st->max_nodes) { st->truncated = true; break; }
       AXUIElementRef child = (AXUIElementRef)CFArrayGetValueAtIndex((CFArrayRef)children, i);
-      if (child != NULL) walk(st, child, depth + 1);
+      if (child != NULL && path_len < 32) {
+        path[path_len] = (int)i;
+        walk(st, child, depth + 1, path, path_len + 1);
+      }
     }
   }
   if (children != NULL) CFRelease(children);
@@ -489,9 +511,92 @@ static AXUIElementRef copy_first_window(AXUIElementRef app) {
   return result;
 }
 
+static int window_index_of(AXUIElementRef app, AXUIElementRef root) {
+  int found = -1;
+  CFTypeRef windows = copy_attr(app, kAXWindowsAttribute);
+  if (windows != NULL && CFGetTypeID(windows) == CFArrayGetTypeID()) {
+    CFIndex n = CFArrayGetCount((CFArrayRef)windows);
+    for (CFIndex i = 0; i < n; i++) {
+      AXUIElementRef w = (AXUIElementRef)CFArrayGetValueAtIndex((CFArrayRef)windows, i);
+      if (w != NULL && CFEqual(w, root)) { found = (int)i; break; }
+    }
+  }
+  if (windows != NULL) CFRelease(windows);
+  return found;
+}
+
 int main(int argc, char **argv) {
-  if (argc < 8) fail("usage: a11y-tree mode x y maxDepth maxNodes includeOffscreen");
+  if (argc < 2) fail("missing command");
   if (!AXIsProcessTrusted()) fail("not-trusted");
+  if (strcmp(argv[1], "a11y-action") == 0) {
+    if (argc < 7) fail("usage: a11y-action pid windowIndex pathCsv action [value]");
+    pid_t apid = (pid_t)atoi(argv[2]);
+    int win_index = atoi(argv[3]);
+    const char *path_csv = argv[4];
+    const char *action = argv[5];
+    const char *value = argv[6];
+    AXUIElementRef app2 = AXUIElementCreateApplication(apid);
+    if (app2 == NULL) fail("no-window");
+    CFTypeRef wins = copy_attr(app2, kAXWindowsAttribute);
+    AXUIElementRef el = NULL;
+    if (wins != NULL && CFGetTypeID(wins) == CFArrayGetTypeID()) {
+      CFIndex n = CFArrayGetCount((CFArrayRef)wins);
+      if (win_index >= 0 && win_index < n) {
+        el = (AXUIElementRef)CFArrayGetValueAtIndex((CFArrayRef)wins, win_index);
+        if (el != NULL) CFRetain(el);
+      }
+    }
+    if (wins != NULL) CFRelease(wins);
+    CFRelease(app2);
+    if (el == NULL) fail("element path no longer exists");
+    if (path_csv[0] != '\0') {
+      char buf[512];
+      strncpy(buf, path_csv, sizeof(buf) - 1);
+      buf[sizeof(buf) - 1] = '\0';
+      char *token = strtok(buf, ",");
+      while (token != NULL) {
+        int idx = atoi(token);
+        CFTypeRef children = copy_attr(el, kAXChildrenAttribute);
+        AXUIElementRef next = NULL;
+        if (children != NULL && CFGetTypeID(children) == CFArrayGetTypeID()) {
+          CFIndex cn = CFArrayGetCount((CFArrayRef)children);
+          if (idx >= 0 && idx < cn) {
+            next = (AXUIElementRef)CFArrayGetValueAtIndex((CFArrayRef)children, idx);
+            if (next != NULL) CFRetain(next);
+          }
+        }
+        if (children != NULL) CFRelease(children);
+        CFRelease(el);
+        el = next;
+        if (el == NULL) fail("element path no longer exists");
+        token = strtok(NULL, ",");
+      }
+    }
+    int ok = 0;
+    if (strcmp(action, "invoke") == 0 || strcmp(action, "toggle") == 0 ||
+        strcmp(action, "select") == 0 || strcmp(action, "expand") == 0 ||
+        strcmp(action, "collapse") == 0) {
+      ok = AXUIElementPerformAction(el, kAXPressAction) == kAXErrorSuccess;
+    } else if (strcmp(action, "focus") == 0) {
+      ok = AXUIElementSetAttributeValue(el, kAXFocusedAttribute, kCFBooleanTrue) == kAXErrorSuccess;
+      if (!ok) ok = AXUIElementPerformAction(el, kAXPressAction) == kAXErrorSuccess;
+    } else if (strcmp(action, "scroll_into_view") == 0) {
+      ok = AXUIElementPerformAction(el, CFSTR("AXScrollToVisible")) == kAXErrorSuccess;
+      if (!ok) ok = AXUIElementPerformAction(el, kAXPressAction) == kAXErrorSuccess;
+    } else if (strcmp(action, "set_value") == 0) {
+      CFStringRef str = CFStringCreateWithCString(kCFAllocatorDefault, value, kCFStringEncodingUTF8);
+      if (str != NULL) {
+        ok = AXUIElementSetAttributeValue(el, kAXValueAttribute, str) == kAXErrorSuccess;
+        CFRelease(str);
+      }
+    }
+    CFRelease(el);
+    if (ok) printf("{\"ok\":true}\n");
+    else printf("{\"ok\":false,\"error\":\"pattern-unsupported\"}\n");
+    fflush(stdout);
+    return 0;
+  }
+  if (argc < 8) fail("usage: a11y-tree mode x y maxDepth maxNodes includeOffscreen");
   const char *mode = argv[1];
   double x = atof(argv[2]);
   double y = atof(argv[3]);
@@ -579,10 +684,11 @@ int main(int argc, char **argv) {
   fputs(",\"className\":", stdout);
   json_string(stdout, wclass);
   fprintf(stdout, ",\"pid\":%d,\"bounds\":{\"x\":%.2f,\"y\":%.2f,\"width\":%.2f,\"height\":%.2f}},\"nodes\":[", pid, wr.x, wr.y, wr.w, wr.h);
-  walk(&st, root, 0);
+  int path_stack[32];
+  walk(&st, root, 0, path_stack, 0);
   fputs("],\"truncated\":", stdout);
   fputs(st.truncated ? "true" : "false", stdout);
-  fputs("}\n", stdout);
+  fprintf(stdout, ",\"windowIndex\":%d}\n", window_index_of(app, root));
 
   if (root != NULL) CFRelease(root);
   if (app != NULL) CFRelease(app);
@@ -664,19 +770,25 @@ export function parseLinuxA11yOutput(stdout) {
   return parseNodeJsonOutput(stdout, 'Linux 无障碍树助手')
 }
 
-/** 通用归一化：ref 重新编号 e1..，bounds/center 按 scaleFactor 换算（Linux factor=1）。 */
-function normalizeA11yResult(parsed, { platform, options, scaleFactor }) {
+/**
+ * 通用归一化：ref 重新编号 e1..，bounds/center 按 scaleFactor 换算（Linux factor=1）。
+ * 同时把原生定位符 path 收进 locators（不进公开结果），供 vp_a11y_action 重新定位元素。
+ * 返回 { result, locators }。
+ */
+function normalizeA11ySnapshot(parsed, { platform, options, scaleFactor }) {
   const windowBounds = macA11yBoundsToPhysical(
     parsed.window?.bounds ?? { x: 0, y: 0, width: 0, height: 0 },
     scaleFactor,
   )
+  const locators = {}
   const nodes = parsed.nodes.map((node, index) => {
     const bounds = macA11yBoundsToPhysical(
       node.bounds ?? { x: 0, y: 0, width: 0, height: 0 },
       scaleFactor,
     )
+    const ref = `e${index + 1}`
     const out = {
-      ref: `e${index + 1}`,
+      ref,
       depth: Number.isInteger(node.depth) ? node.depth : 0,
       role: String(node.role ?? ''),
       name: String(node.name ?? ''),
@@ -692,21 +804,40 @@ function normalizeA11yResult(parsed, { platform, options, scaleFactor }) {
       }
     }
     if (node.focused === true) out.focused = true
+    const path = Array.isArray(node.path) ? node.path.map((v) => Number(v)).filter((v) => Number.isInteger(v)) : []
+    if (platform === 'darwin') {
+      locators[ref] = {
+        pid: Number(parsed.window?.pid ?? 0),
+        windowIndex: Number(parsed.window?.windowIndex ?? -1),
+        path,
+        role: out.role,
+      }
+    } else if (platform === 'linux') {
+      locators[ref] = { path, role: out.role }
+    }
     return out
   })
   return {
-    platform,
-    source: options.mode,
-    window: {
-      title: String(parsed.window?.title ?? ''),
-      className: String(parsed.window?.className ?? ''),
-      hwnd: Number(parsed.window?.pid ?? 0),
-      bounds: windowBounds,
+    result: {
+      platform,
+      source: options.mode,
+      window: {
+        title: String(parsed.window?.title ?? ''),
+        className: String(parsed.window?.className ?? ''),
+        hwnd: Number(parsed.window?.pid ?? 0),
+        bounds: windowBounds,
+      },
+      nodeCount: nodes.length,
+      truncated: parsed.truncated === true,
+      nodes,
     },
-    nodeCount: nodes.length,
-    truncated: parsed.truncated === true,
-    nodes,
+    locators,
   }
+}
+
+/** 通用归一化（只要公开结果）。 */
+function normalizeA11yResult(parsed, options) {
+  return normalizeA11ySnapshot(parsed, options).result
 }
 
 /**
@@ -801,8 +932,7 @@ async function readMacScaleFactor() {
   }
 }
 
-async function macTreeAction(options) {
-  const scaleFactor = await readMacScaleFactor()
+async function macCaptureTree(options, scaleFactor) {
   const binary = await ensureMacA11yBinary()
   const argv = buildMacA11yArgs({ ...options, scaleFactor })
   let stdout
@@ -827,7 +957,19 @@ async function macTreeAction(options) {
     )
   }
   const parsed = parseMacA11yOutput(stdout)
-  return normalizeMacA11yResult(parsed, { options, scaleFactor })
+  const { result, locators } = normalizeA11ySnapshot(parsed, { platform: 'darwin', options, scaleFactor })
+  return {
+    result,
+    snapshot: {
+      platform: 'darwin',
+      source: options.mode,
+      options,
+      scaleFactor,
+      window: result.window,
+      nodes: result.nodes,
+      locators,
+    },
+  }
 }
 
 // ============================================================================
@@ -1117,11 +1259,32 @@ def window_for_point(desktop, x, y):
         node = parent
     return node
 
-def collect(root, max_depth, max_nodes, include_offscreen):
+def path_from_desktop(acc):
+    indices = []
+    node = acc
+    for _ in range(128):
+        parent = prop(node, ['parent', 'getParent'], None)
+        if parent is None:
+            break
+        try:
+            idx = node.getIndexInParent()
+        except Exception:
+            try:
+                idx = node.indexInParent
+            except Exception:
+                return None
+        if idx is None:
+            return None
+        indices.insert(0, int(idx))
+        node = parent
+    return indices
+
+
+def collect(root, max_depth, max_nodes, include_offscreen, root_prefix):
     nodes = []
     state = {'truncated': False}
 
-    def walk(acc, depth):
+    def walk(acc, depth, rel_path):
         if acc is None:
             return
         if len(nodes) >= max_nodes:
@@ -1143,6 +1306,7 @@ def collect(root, max_depth, max_nodes, include_offscreen):
                 'role': role,
                 'name': name,
                 'enabled': bool(enabled),
+                'path': list(root_prefix) + list(rel_path),
             }
             automation_id = get_attributes_id(acc)
             if automation_id:
@@ -1156,16 +1320,125 @@ def collect(root, max_depth, max_nodes, include_offscreen):
             nodes.append(node)
         if depth >= max_depth:
             return
-        for child in iter_children(acc):
+        for idx, child in enumerate(iter_children(acc)):
             if len(nodes) >= max_nodes:
                 state['truncated'] = True
                 break
-            walk(child, depth + 1)
+            walk(child, depth + 1, rel_path + [idx])
 
-    walk(root, 0)
+    walk(root, 0, [])
     return nodes, state['truncated']
 
+def do_action(el, action, value):
+    if action == 'focus':
+        try:
+            component = el.queryComponent()
+            component.grabFocus()
+            return True
+        except Exception:
+            pass
+    if action == 'set_value':
+        try:
+            value_iface = el.queryValue()
+            try:
+                value_iface.setCurrentValue(float(value))
+                return True
+            except Exception:
+                pass
+        except Exception:
+            pass
+        try:
+            editable = el.queryEditableText()
+            editable.setTextContents(str(value))
+            return True
+        except Exception:
+            return False
+    preferred = {
+        'invoke': ['click', 'press', 'activate'],
+        'toggle': ['toggle', 'click', 'press'],
+        'select': ['click', 'select', 'press'],
+        'expand': ['expand', 'click', 'press'],
+        'collapse': ['collapse', 'click', 'press'],
+        'scroll_into_view': ['scroll', 'show', 'press'],
+    }.get(action, ['click', 'press'])
+    try:
+        action_iface = el.queryAction()
+        count = prop(action_iface, ['nActions', 'getNActions'], 0)
+        try:
+            count = int(count)
+        except Exception:
+            count = 0
+        names = []
+        for i in range(count):
+            try:
+                names.append(str(action_iface.getName(i)))
+            except Exception:
+                names.append('')
+        chosen = -1
+        for wanted in preferred:
+            for i, name in enumerate(names):
+                if wanted in name.lower():
+                    chosen = i
+                    break
+            if chosen >= 0:
+                break
+        if chosen < 0 and count > 0:
+            chosen = 0
+        if chosen < 0:
+            return False
+        action_iface.doAction(chosen)
+        return True
+    except Exception:
+        return False
+
+def run_action(argv):
+    if len(argv) < 2:
+        sys.stderr.write('usage: a11y-action pathCsv action [value] [expectedRole]\n')
+        return 2
+    path_csv = argv[0]
+    action = argv[1]
+    value = argv[2] if len(argv) > 2 else ''
+    expected_role = argv[3] if len(argv) > 3 else ''
+    try:
+        desktop = pyatspi.Registry.getDesktop(0)
+    except Exception as exc:
+        sys.stderr.write('atspi-failed: ' + str(exc) + '\n')
+        return 3
+    if desktop is None:
+        sys.stderr.write('atspi-failed: desktop is None\n')
+        return 3
+    el = desktop
+    try:
+        if path_csv:
+            for part in path_csv.split(','):
+                if part == '':
+                    continue
+                el = child_at(el, int(part))
+                if el is None:
+                    sys.stderr.write('element path no longer exists\n')
+                    return 2
+    except Exception:
+        sys.stderr.write('element path no longer exists\n')
+        return 2
+    if el is None:
+        sys.stderr.write('element path no longer exists\n')
+        return 2
+    if expected_role:
+        actual_role = map_role(get_role_raw(el))
+        if actual_role and actual_role != expected_role:
+            sys.stderr.write('element role changed since snapshot\n')
+            return 2
+    ok = do_action(el, action, value)
+    sys.stdout.write(json.dumps({'ok': bool(ok), 'error': '' if ok else 'pattern-unsupported'}) + '\n')
+    sys.stdout.flush()
+    return 0
+
 def main():
+    if len(sys.argv) < 2:
+        sys.stderr.write('usage: a11y-tree ... | a11y-action ...\n')
+        return 2
+    if sys.argv[1] == 'a11y-action':
+        return run_action(sys.argv[2:])
     if len(sys.argv) < 8:
         sys.stderr.write('usage: a11y-tree mode x y maxDepth maxNodes includeOffscreen\n')
         return 2
@@ -1198,7 +1471,10 @@ def main():
         if root is None:
             sys.stderr.write('no-window\n')
             return 2
-    nodes, truncated = collect(root, max_depth, max_nodes, include_offscreen)
+    root_prefix = path_from_desktop(root)
+    if root_prefix is None:
+        root_prefix = []
+    nodes, truncated = collect(root, max_depth, max_nodes, include_offscreen, root_prefix)
     title = get_name(root)
     class_name = map_role(get_role_raw(root))
     if not title:
@@ -1228,7 +1504,7 @@ if __name__ == '__main__':
         sys.exit(3)
 `
 
-async function linuxTreeAction(options) {
+async function linuxCaptureTree(options) {
   writeFileSync(LINUX_SCRIPT_PATH, LINUX_HELPER_SOURCE, 'utf8')
   const argv = buildLinuxA11yArgs(options)
   let stdout
@@ -1266,27 +1542,22 @@ async function linuxTreeAction(options) {
     )
   }
   const parsed = parseLinuxA11yOutput(stdout)
-  return normalizeLinuxA11yResult(parsed, { options })
+  const { result, locators } = normalizeA11ySnapshot(parsed, { platform: 'linux', options, scaleFactor: 1 })
+  return {
+    result,
+    snapshot: {
+      platform: 'linux',
+      source: options.mode,
+      options,
+      scaleFactor: 1,
+      window: result.window,
+      nodes: result.nodes,
+      locators,
+    },
+  }
 }
 
-/**
- * 读取无障碍树。Windows 走 UI Automation，macOS 走 AXUIElement，Linux 走 AT-SPI；
- * 其他平台直接报错（不静默返回空树）。返回节点坐标全部是物理像素，与截图 / 虚拟鼠标同一坐标系。
- */
-export async function a11yTreeAction(args = {}) {
-  const options = validateOptions(args)
-  if (process.platform === 'darwin') {
-    return await macTreeAction(options)
-  }
-  if (process.platform === 'linux') {
-    return await linuxTreeAction(options)
-  }
-  if (process.platform !== 'win32') {
-    throw new Error(
-      `vp_a11y_tree: 无障碍树目前仅支持 Windows、macOS 与 Linux（当前平台 ${process.platform}），` +
-      '不会返回空树冒充成功',
-    )
-  }
+async function winCaptureTree(options) {
   // 每次写入最新脚本：同一版本号下修 bug 时，不会因为 tmpdir 里残留旧脚本而继续踩坑。
   writeFileSync(HELPER_SCRIPT_PATH, HELPER_SCRIPT, 'utf8')
   const argv = [
@@ -1318,12 +1589,237 @@ export async function a11yTreeAction(args = {}) {
     throw new Error(`vp_a11y_tree: 无障碍树读取失败${stderr === '' ? `：${error?.message ?? String(error)}` : `：${stderr}`}`)
   }
   const parsed = parseHelperOutput(stdout)
-  return {
+  const nodes = Array.isArray(parsed.nodes) ? parsed.nodes : []
+  const rawLocators = parsed.locators !== null && typeof parsed.locators === 'object' ? parsed.locators : {}
+  const locators = {}
+  for (const node of nodes) {
+    const loc = rawLocators[node.ref] !== null && typeof rawLocators[node.ref] === 'object' ? rawLocators[node.ref] : {}
+    locators[node.ref] = {
+      path: Array.isArray(loc.path) ? loc.path.map((v) => Number(v)).filter((v) => Number.isInteger(v)) : [],
+      runtimeId: Array.isArray(loc.runtimeId) ? loc.runtimeId.map((v) => Number(v)).filter((v) => Number.isInteger(v)) : [],
+      role: String(node.role ?? ''),
+      name: String(node.name ?? ''),
+    }
+  }
+  const result = {
     platform: 'win32',
     source: options.mode,
     window: parsed.window,
-    nodeCount: Array.isArray(parsed.nodes) ? parsed.nodes.length : 0,
+    nodeCount: nodes.length,
     truncated: parsed.truncated === true,
-    nodes: parsed.nodes,
+    nodes,
   }
+  return {
+    result,
+    snapshot: {
+      platform: 'win32',
+      source: options.mode,
+      options,
+      scaleFactor: undefined,
+      window: parsed.window,
+      nodes,
+      locators,
+    },
+  }
+}
+
+/** 抓取一份无障碍快照（不分配 snapshotId，不写 store）。 */
+export async function captureA11ySnapshot(options, { scaleFactor } = {}) {
+  if (process.platform === 'darwin') {
+    const sf = scaleFactor ?? await readMacScaleFactor()
+    return await macCaptureTree(options, sf)
+  }
+  if (process.platform === 'linux') {
+    return await linuxCaptureTree(options)
+  }
+  if (process.platform !== 'win32') {
+    throw new Error(
+      `vp_a11y_tree: 无障碍树目前仅支持 Windows、macOS 与 Linux（当前平台 ${process.platform}），` +
+      '不会返回空树冒充成功',
+    )
+  }
+  return await winCaptureTree(options)
+}
+
+/**
+ * 读取无障碍树。Windows 走 UI Automation，macOS 走 AXUIElement，Linux 走 AT-SPI；
+ * 返回的 snapshotId 可供 vp_a11y_action / vp_a11y_diff / vp_wait_a11y_change 使用。
+ */
+export async function a11yTreeAction(args = {}) {
+  const options = validateOptions(args)
+  const { result, snapshot } = await captureA11ySnapshot(options)
+  const snapshotId = saveA11ySnapshot(snapshot)
+  return { ...result, snapshotId }
+}
+
+// ============================================================================
+// 无障碍动作（原生 Pattern / AX Action / AT-SPI Action）
+// ============================================================================
+
+const A11Y_ACT_SCRIPT_PATH = join(tmpdir(), `vision-pilot-a11y-act-windows-${HELPER_VERSION}.ps1`)
+
+const A11Y_ACT_SCRIPT = String.raw`param(
+  [long]$Hwnd,
+  [string]$Path = '',
+  [string]$RuntimeId = '',
+  [string]$Action,
+  [string]$Value = ''
+)
+$ErrorActionPreference = 'Stop'
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+function Reply($obj) {
+  [Console]::Out.WriteLine(($obj | ConvertTo-Json -Compress))
+  [Console]::Out.Flush()
+}
+try {
+  $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$Hwnd)
+  if ($null -eq $root) { throw 'window no longer exists' }
+  $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+  $el = $root
+  if ($Path -ne '') {
+    foreach ($part in ($Path -split ',')) {
+      if ($part -eq '') { continue }
+      $idx = [int]$part
+      $child = $walker.GetFirstChild($el)
+      for ($i = 0; $i -lt $idx -and $null -ne $child; $i++) { $child = $walker.GetNextSibling($child) }
+      if ($null -eq $child) { throw 'element path no longer exists' }
+      $el = $child
+    }
+  }
+  if ($RuntimeId -ne '') {
+    try {
+      $expected = @($RuntimeId -split ',' | Where-Object { $_ -ne '' } | ForEach-Object { [int]$_ })
+      $actual = @($el.GetRuntimeId())
+      if ($actual.Length -ne $expected.Length) { throw 'mismatch' }
+      for ($i = 0; $i -lt $actual.Length; $i++) { if ([int]$actual[$i] -ne $expected[$i]) { throw 'mismatch' } }
+    } catch { throw 'element changed since snapshot' }
+  }
+  switch ($Action) {
+    'invoke' {
+      $p = $null
+      if ($el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$p)) { $p.Invoke() } else { throw 'pattern-unsupported' }
+    }
+    'set_value' {
+      $p = $null
+      if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$p)) {
+        if ($p.Current.IsReadOnly) { throw 'element value is read-only' }
+        $p.SetValue($Value)
+      } else { throw 'pattern-unsupported' }
+    }
+    'toggle' {
+      $p = $null
+      if ($el.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$p)) { $p.Toggle() } else { throw 'pattern-unsupported' }
+    }
+    'expand' {
+      $p = $null
+      if ($el.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$p)) { $p.Expand() } else { throw 'pattern-unsupported' }
+    }
+    'collapse' {
+      $p = $null
+      if ($el.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$p)) { $p.Collapse() } else { throw 'pattern-unsupported' }
+    }
+    'select' {
+      $p = $null
+      if ($el.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$p)) { $p.Select() } else { throw 'pattern-unsupported' }
+    }
+    'focus' { $el.SetFocus() }
+    'scroll_into_view' {
+      $p = $null
+      if ($el.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern, [ref]$p)) { $p.ScrollIntoView() } else { throw 'pattern-unsupported' }
+    }
+    default { throw "unknown action: $Action" }
+  }
+  Reply @{ ok = $true }
+} catch {
+  Reply @{ ok = $false; error = $_.Exception.Message }
+}
+`
+
+function parseActionResponse(stdout, label) {
+  const lines = String(stdout ?? '').split('\n').map((s) => s.trim()).filter((s) => s !== '')
+  for (let i = lines.length - 1; i >= 0; i--) {
+    try {
+      const parsed = JSON.parse(lines[i])
+      if (parsed !== null && typeof parsed === 'object' && typeof parsed.ok === 'boolean') return parsed
+    } catch {
+      // continue
+    }
+  }
+  throw new Error(`${label}返回了无法解析的结果`)
+}
+
+/**
+ * 用原生无障碍接口执行一次动作。返回 { ok, error? }；
+ * 元素失效/模式不支持都走 ok:false，由上层决定是否回退虚拟鼠标。
+ */
+export async function performA11yNativeAction({ snapshot, locator, action, value = '' }) {
+  if (snapshot === null || typeof snapshot !== 'object') throw new Error('performA11yNativeAction: 缺少快照')
+  if (locator === null || typeof locator !== 'object') throw new Error('performA11yNativeAction: 缺少定位信息')
+  if (snapshot.platform === 'win32') {
+    writeFileSync(A11Y_ACT_SCRIPT_PATH, A11Y_ACT_SCRIPT, 'utf8')
+    const argv = [
+      '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-File', A11Y_ACT_SCRIPT_PATH,
+      '-Hwnd', String(snapshot.window?.hwnd ?? 0),
+      '-Path', (locator.path ?? []).join(','),
+      '-RuntimeId', (locator.runtimeId ?? []).join(','),
+      '-Action', action,
+      '-Value', String(value ?? ''),
+    ]
+    try {
+      const result = await execFileAsync('powershell.exe', argv, {
+        timeout: 20000, maxBuffer: 4 * 1024 * 1024, windowsHide: true, encoding: 'utf8',
+      })
+      return parseActionResponse(result.stdout, 'Windows 无障碍操作助手')
+    } catch (error) {
+      const stderr = error?.stderr === undefined
+        ? ''
+        : (typeof error.stderr === 'string' ? error.stderr : error.stderr.toString('utf8')).trim()
+      return { ok: false, error: stderr === '' ? (error?.message ?? String(error)) : stderr }
+    }
+  }
+  if (snapshot.platform === 'darwin') {
+    const binary = await ensureMacA11yBinary()
+    const argv = [
+      'a11y-action',
+      String(locator.pid ?? 0),
+      String(locator.windowIndex ?? -1),
+      (locator.path ?? []).join(','),
+      action,
+      String(value ?? ''),
+    ]
+    try {
+      const result = await execFileAsync(binary, argv, { timeout: 15000, maxBuffer: 4 * 1024 * 1024 })
+      const stdout = typeof result.stdout === 'string' ? result.stdout : result.stdout.toString('utf8')
+      return parseActionResponse(stdout, 'macOS 无障碍操作助手')
+    } catch (error) {
+      const stderr = error?.stderr === undefined
+        ? ''
+        : (typeof error.stderr === 'string' ? error.stderr : error.stderr.toString('utf8')).trim()
+      if (/not-trusted/i.test(stderr)) return { ok: false, error: MAC_TRUST_HINT }
+      return { ok: false, error: stderr === '' ? (error?.message ?? String(error)) : stderr }
+    }
+  }
+  if (snapshot.platform === 'linux') {
+    writeFileSync(LINUX_SCRIPT_PATH, LINUX_HELPER_SOURCE, 'utf8')
+    const argv = [
+      LINUX_SCRIPT_PATH,
+      'a11y-action',
+      (locator.path ?? []).join(','),
+      action,
+      String(value ?? ''),
+      String(locator.role ?? ''),
+    ]
+    try {
+      const result = await execFileAsync('python3', argv, { timeout: 20000, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8' })
+      return parseActionResponse(result.stdout, 'Linux 无障碍操作助手')
+    } catch (error) {
+      const stderr = error?.stderr === undefined
+        ? ''
+        : (typeof error.stderr === 'string' ? error.stderr : error.stderr.toString('utf8')).trim()
+      return { ok: false, error: stderr === '' ? (error?.message ?? String(error)) : stderr }
+    }
+  }
+  return { ok: false, error: '不支持的无障碍平台' }
 }
